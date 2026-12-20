@@ -399,7 +399,7 @@ fun HomeScreen(
 
             // 没服务器 → 推不了更新。版本号和「新版在哪」必须写在打开就看到的地方。
             // 不是装饰：识别模板是跟着 APK 走的，用户不知道自己旧了，就会一直停在旧版。
-            Text("v$ver · 新版只在小红书「鸣山雨」发", fontSize = 11.sp, color = BLUE)
+            Text("v$ver · 新版只在「鸣山雨」发布，具体见攻略9", fontSize = 11.sp, color = BLUE)
             Text("没服务器，推不了更新通知", fontSize = 11.sp, color = FAINT)
 
             Spacer(Modifier.height(if (compact) 10.dp else 13.dp))

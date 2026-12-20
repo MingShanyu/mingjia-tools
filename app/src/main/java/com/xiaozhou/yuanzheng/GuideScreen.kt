@@ -3,6 +3,7 @@ package com.xiaozhou.yuanzheng
 import android.content.Context
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -62,7 +63,7 @@ import androidx.compose.ui.window.Dialog
  *   · 原稿改了 → 双击「同步攻略到APP.bat」→ 重新编译才会进包
  */
 
-data class GuideDoc(val no: String, val file: String, val title: String)
+data class GuideDoc(val no: String, val file: String, val title: String, val hidden: Boolean = false)
 
 val GuideDocs = listOf(
     GuideDoc("01", "1_我们的初衷.md", "我们的初衷"),
@@ -73,6 +74,9 @@ val GuideDocs = listOf(
     GuideDoc("06", "6_认不出地名怎么办.md", "认不出地名"),
     GuideDoc("07", "7_如何自学习识别.md", "如何自学习识别"),
     GuideDoc("08", "8_如何自校准字库_少数读不全时.md", "如何自校准字库"),
+    GuideDoc("09", "9_更新发布地.md", "更新发布地"),
+    // 不进目录：只从《更新发布地》里的 [[卡片:…]] 点进去
+    GuideDoc("", "写给愿意赞助者的一封信.md", "写给愿意赞助者的一封信", hidden = true),
 )
 
 private fun guideRead(ctx: Context, file: String): String =
@@ -187,6 +191,7 @@ private fun GuideDirectory(onBack: () -> Unit, onOpen: (Int) -> Unit) {
             Spacer(Modifier.height(18.dp))
 
             GuideDocs.forEachIndexed { idx, d ->
+                if (d.hidden) return@forEachIndexed
                 Row(
                     Modifier.fillMaxWidth()
                         .background(CARD, RoundedCornerShape(14.dp))
@@ -233,6 +238,8 @@ private fun GuideDoc(docIndex: Int, onBack: () -> Unit, onOpen: (Int) -> Unit) {
     val ctx = LocalContext.current
     val doc = GuideDocs.getOrNull(docIndex) ?: return
     val blocks = remember(docIndex) { GuideParse.parse(guideRead(ctx, doc.file)) }
+    // 换篇目（点卡片／点《链接》）时回到该篇顶头，不沿用上一篇滚到的位置
+    val docScroll = remember(docIndex) { ScrollState(0) }
 
     BoxWithConstraints(
         Modifier.fillMaxSize().background(BG).systemBarsPadding(),
@@ -243,7 +250,7 @@ private fun GuideDoc(docIndex: Int, onBack: () -> Unit, onOpen: (Int) -> Unit) {
 
         Column(
             Modifier.fillMaxHeight().widthIn(max = 520.dp).padding(horizontal = side)
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(docScroll)
         ) {
             Spacer(Modifier.height(20.dp))
 
@@ -279,6 +286,7 @@ private sealed interface GuideBlock {
     data class Num(val num: String, val text: String) : GuideBlock
     data class Pic(val name: String, val width: Int?) : GuideBlock
     data class Table(val rows: List<List<String>>) : GuideBlock
+    data class Card(val doc: Int) : GuideBlock
     object Divider : GuideBlock
 }
 
@@ -307,6 +315,14 @@ private object GuideParse {
                     flush()
                     val t = guideSubtitle(line)
                     if (t.isNotBlank()) out.add(GuideBlock.Sub(t))
+                }
+
+                // 单独一行的卡片：[[卡片:写给愿意赞助者的一封信]] → 目录式的卡片，点了翻到那一篇
+                line.startsWith("[[卡片:") && line.endsWith("]]") -> {
+                    flush()
+                    val inner = line.removePrefix("[[卡片:").removeSuffix("]]").trim()
+                    val hit = guideDocIndex(inner)
+                    if (hit >= 0) out.add(GuideBlock.Card(hit)) else para.append(line)
                 }
 
                 line.startsWith("![[") && line.endsWith("]]") -> {
@@ -354,6 +370,11 @@ private object GuideParse {
                     out.add(GuideBlock.Bullet(line.removePrefix("- ").trim()))
                 }
 
+                line.startsWith("· ") -> {
+                    flush()
+                    out.add(GuideBlock.Bullet(line.removePrefix("· ").trim()))
+                }
+
                 numRe.matches(line) -> {
                     flush()
                     val m = numRe.matchEntire(line)!!
@@ -381,23 +402,33 @@ private fun GuideBlockView(b: GuideBlock, onOpen: (Int) -> Unit) {
             Spacer(Modifier.height(8.dp))
         }
         is GuideBlock.H1 -> {
-            Spacer(Modifier.height(10.dp))
-            Text(b.text, fontSize = 24.sp, fontWeight = FontWeight.Bold, color = TXT, lineHeight = 32.sp)
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(22.dp))
+            Row(Modifier.fillMaxWidth()) {
+                Box(
+                    Modifier.padding(top = 4.dp).width(4.dp).height(20.dp)
+                        .background(BLUE, RoundedCornerShape(2.dp))
+                )
+                Spacer(Modifier.width(9.dp))
+                Text(
+                    b.text.replace("**", ""), fontSize = 21.sp, fontWeight = FontWeight.Bold,
+                    color = TXT, lineHeight = 29.sp
+                )
+            }
+            Spacer(Modifier.height(8.dp))
         }
         is GuideBlock.H2 -> {
-            Spacer(Modifier.height(20.dp))
-            Text(b.text, fontSize = 19.sp, fontWeight = FontWeight.Bold, color = TXT, lineHeight = 26.sp)
+            Spacer(Modifier.height(18.dp))
+            Text(b.text.replace("**", ""), fontSize = 19.sp, fontWeight = FontWeight.Bold, color = TXT, lineHeight = 26.sp)
             Spacer(Modifier.height(8.dp))
         }
         is GuideBlock.H3 -> {
-            Spacer(Modifier.height(14.dp))
-            Text(b.text, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = TXT, lineHeight = 24.sp)
+            Spacer(Modifier.height(16.dp))
+            Text(b.text.replace("**", ""), fontSize = 17.sp, fontWeight = FontWeight.Bold, color = TXT, lineHeight = 24.sp)
             Spacer(Modifier.height(6.dp))
         }
         is GuideBlock.Para -> {
             GuideInline(b.text, 17.sp, 29.sp, TXT, onOpen)
-            Spacer(Modifier.height(9.dp))
+            Spacer(Modifier.height(11.dp))
         }
         is GuideBlock.Bullet -> {
             Row(Modifier.fillMaxWidth()) {
@@ -405,7 +436,7 @@ private fun GuideBlockView(b: GuideBlock, onOpen: (Int) -> Unit) {
                 Spacer(Modifier.width(7.dp))
                 GuideInline(b.text, 17.sp, 29.sp, TXT, onOpen, Modifier.weight(1f))
             }
-            Spacer(Modifier.height(7.dp))
+            Spacer(Modifier.height(9.dp))
         }
         is GuideBlock.Num -> {
             Row(Modifier.fillMaxWidth()) {
@@ -417,6 +448,31 @@ private fun GuideBlockView(b: GuideBlock, onOpen: (Int) -> Unit) {
                 GuideInline(b.text, 17.sp, 29.sp, TXT, onOpen, Modifier.weight(1f))
             }
             Spacer(Modifier.height(7.dp))
+        }
+        is GuideBlock.Card -> {
+            val ctx = LocalContext.current
+            val doc = GuideDocs[b.doc]
+            val sub = remember(b.doc) { guideSubtitle(guideRead(ctx, doc.file)) }
+            Spacer(Modifier.height(2.dp))
+            Row(
+                Modifier.fillMaxWidth()
+                    .background(CARD, RoundedCornerShape(14.dp))
+                    .border(1.dp, STROKE, RoundedCornerShape(14.dp))
+                    .clickable { onOpen(b.doc) }
+                    .padding(horizontal = 14.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(doc.title, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = TXT)
+                    if (sub.isNotBlank()) {
+                        Spacer(Modifier.height(3.dp))
+                        Text(sub, fontSize = 14.sp, color = DIM, lineHeight = 20.sp)
+                    }
+                }
+                Spacer(Modifier.width(8.dp))
+                Text("›", fontSize = 18.sp, color = FAINT)
+            }
+            Spacer(Modifier.height(10.dp))
         }
         is GuideBlock.Pic -> {
             GuidePic(b.name, b.width)
@@ -457,6 +513,13 @@ private fun GuideInline(
     )
 }
 
+/** 按文件名／文件名后缀／标题找篇目；找不到 -1 */
+private fun guideDocIndex(name: String): Int = GuideDocs.indexOfFirst {
+    it.file.removeSuffix(".md") == name ||
+        it.file.removeSuffix(".md").endsWith("_$name") ||
+        it.title == name
+}
+
 /** **粗体** + [[链接]]（写成《标题》，点了跳那一篇） */
 private fun guideAnnotated(src: String): AnnotatedString = buildAnnotatedString {
     var i = 0
@@ -481,11 +544,7 @@ private fun guideAnnotated(src: String): AnnotatedString = buildAnnotatedString 
                     i = src.length
                 } else {
                     val inner = src.substring(i + 2, end).substringBefore("|").trim()
-                    val hit = GuideDocs.indexOfFirst {
-                        it.file.removeSuffix(".md") == inner ||
-                            it.file.removeSuffix(".md").endsWith("_$inner") ||
-                            it.title == inner
-                    }
+                    val hit = guideDocIndex(inner)
                     if (hit >= 0) {
                         pushStringAnnotation("doc", hit.toString())
                         pushStyle(SpanStyle(color = BLUE, fontWeight = FontWeight.Medium))
