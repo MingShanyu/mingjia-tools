@@ -1,0 +1,97 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- 到点提醒要发通知 -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 常驻监控（前台服务） -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- 读游戏画面（MediaProjection 录屏授权）—— Android 14 起要单独声明这个类型 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <!-- 系统闹钟模式（Android 12+ 需要） -->
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- 屏幕边上那颗「读取状况」按钮。授一次长期有效，由玩家自己在系统设置里给 -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+
+    <!-- ⚠️ Android 11+ 的「包可见性」：没有这一段，getLaunchIntentForPackage 会静默返回 null ——
+         按了没反应、不报错。申请的内容只有「看得见这一个游戏」，不是「看得见所有应用」
+         （后者要 QUERY_ALL_PACKAGES，是敏感权限，没必要）。
+         这里的包名必须和 Data.kt 的 GAME_PKG 一致；换包名要两处一起改。 -->
+    <queries>
+        <package android:name="com.youzu.djlw" />
+    </queries>
+
+    <!-- allowBackup：12-13 关掉。这个 App 存的全是本机的识别结果和偏好，
+         本来就没有「换手机要带走」的东西；开着反而让系统云备份顺手把它拷走一份。
+         关掉之后换机就是干净的，也不会有旧数据在别处复活。 -->
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="鸣家工具屋"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.Yuanzheng">
+
+        <!-- 锁竖屏：游戏是横屏，从游戏跳回来系统会把方向带过来，
+             不锁的话界面会整个横过去、卡片挤成一团（12-07 实测踩到） -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:screenOrientation="portrait"
+            android:configChanges="orientation|screenSize|keyboardHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".MonitorService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="离线的远征到点本地提醒，不联网、不采集数据" />
+        </service>
+
+        <service
+            android:name=".CaptureService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
+
+        <!-- 屏幕边上那颗「读取状况」按钮。它自己不读屏；按它才去要授权 -->
+        <service
+            android:name=".FloatingService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="屏幕上的一个悬浮按钮，玩家点了才去读一次游戏画面，不联网、不上传" />
+        </service>
+
+        <!-- 只为弹一次系统录屏授权而存在的空页：拿完结果立刻关，不显示任何内容。
+             singleInstance + 空 taskAffinity：让它独占一个 task。
+             否则它会跟主界面同 task，一启动就把整个 App 拉到最前 ——
+             玩家在游戏里点「读取状况」，结果跳回 App 才弹框、读完抓到的还是 App 自己（12-12 实测）。 -->
+        <activity
+            android:name=".AuthActivity"
+            android:exported="false"
+            android:theme="@style/Theme.Yuanzheng.Invisible"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:launchMode="singleInstance"
+            android:taskAffinity=""
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+
+        <receiver
+            android:name=".AlarmReceiver"
+            android:exported="false" />
+
+        <!-- 到点通知上的「停止铃声」按钮 / 划掉通知 → 掐掉正在响的那一声 -->
+        <receiver
+            android:name=".RingStopReceiver"
+            android:exported="false" />
+
+    </application>
+
+</manifest>

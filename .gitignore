@@ -1,0 +1,22 @@
+# 签名与密钥：绝不进仓库
+signing/
+*.jks
+*.keystore
+*.p12
+*.pfx
+signing.properties
+local.properties
+*口令*
+
+# 构建产物与缓存
+.gradle/
+build/
+app/build/
+*.apk
+*.aab
+*.log
+
+# 本机与 IDE
+.idea/
+*.iml
+.DS_Store

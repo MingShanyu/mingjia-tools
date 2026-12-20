@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Yuanzheng" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:statusBarColor">#FFF5F3EF</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+
+    <!-- 只要一次录屏授权用的空页：不显示任何东西，拿完结果立刻关 -->
+    <style name="Theme.Yuanzheng.Invisible" parent="android:Theme.Translucent.NoTitleBar">
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:backgroundDimEnabled">false</item>
+    </style>
+</resources>

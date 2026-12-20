@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 图标底色：纸色。字是墨色「墨鸣」，见 mipmap-*/ic_launcher_foreground.png -->
+    <color name="ic_launcher_bg">#F5F3EF</color>
+</resources>
