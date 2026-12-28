@@ -43,13 +43,13 @@ object SoundImport {
      * 复制进音乐库，返回新地址；失败返回 null。
      * 用 IS_PENDING，拷完才对外可见 —— 半截文件不会被音乐 App 扫到。
      */
-    fun import(ctx: Context, src: Uri, rawName: String): Uri? {
+    fun import(ctx: Context, src: Uri, rawName: String, prefix: String = "远征铃声"): Uri? {
         if (!supported()) return null
         val res = ctx.contentResolver
         val mime = res.getType(src) ?: "audio/mpeg"
         val ext = extOf(mime, rawName)
         val stamp = System.currentTimeMillis()
-        val shown = "远征铃声_${baseName(rawName)}_$stamp.$ext"
+        val shown = "${prefix}_${baseName(rawName)}_$stamp.$ext"
 
         val values = ContentValues().apply {
             put(MediaStore.Audio.Media.DISPLAY_NAME, shown)

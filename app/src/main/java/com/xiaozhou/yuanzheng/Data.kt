@@ -28,6 +28,13 @@ data class Team(
 }
 
 /**
+ * 1.0.12f：待机 ≠ 未安排。
+ * 面板读到「待机中」或校准页「存为待机」写的都是 place＝「在家 · 待机」、dueAt＝-1。
+ * 界面靠这个分家：待机队不显示倒计时、不写「还没安排远征」。
+ */
+val Team.isIdle: Boolean get() = !arranged && place == "在家 · 待机"
+
+/**
  * 全 App 唯一的一份队伍数据。
  * UI 和后台服务读同一个对象，靠【绝对到点时刻】对齐，
  * 不靠谁去同步 tick —— 服务和界面各算各的，结果一致。
@@ -58,6 +65,15 @@ object Teams {
     val hasPending: Boolean
         get() = pendingDue.isNotEmpty() || pendingCode.isNotEmpty() || pendingIdle.isNotEmpty()
 
+    // 1.0.14h：每一轮读取开始（onStartCommand）时清一次 —— 上一轮没确认完的 pending
+    // 时间基准是上一轮的，跨轮留着只会把新帧否掉（12-27 清空 → 重读实测：4、5 队
+    // 靠上一轮残值差 2.9 秒永远过不了确认，盘里一直是 -2）。
+    fun beginRound() {
+        pendingDue.clear()
+        pendingCode.clear()
+        pendingIdle.clear()
+    }
+
     fun init(ctx: android.content.Context) {
         if (initialized) return
         appCtx = ctx.applicationContext
@@ -79,6 +95,8 @@ object Teams {
                 val due = kv[1].toLongOrNull() ?: continue
                 val code = if (kv.size >= 3) kv[2] else ""
                 val old = map[no] ?: continue
+                // 1.0.14a：-2 = 「未安排」（初始空本丸）的记号，直接留 build 里的默认值
+                if (due == -2L) continue
                 val info = YZ_TABLE[code]
                 // due <= 0 是他自己按「这一队在家」存下的（面板读到待机就写 -1）。
                 // 重启后不能当成「远征进行中」——那句谎话一挂就是十几分钟。
@@ -107,7 +125,11 @@ object Teams {
     private fun persistDue() {
         val ctx = appCtx ?: return
         val sp = ctx.getSharedPreferences("yz", android.content.Context.MODE_PRIVATE)
-        val s = list.joinToString(";") { "${it.no}:${it.dueAt}:${it.code}" }
+        // 1.0.14a：「未安排」和「在家 · 待机」都是 dueAt=-1，原样写盘分不出来 ——
+        // 清空后一重启就全变成「在家 · 待机」。未安排单独写 -2 当记号。
+        val s = list.joinToString(";") { t ->
+            if (t.place == "未安排") "${t.no}:-2:" else "${t.no}:${t.dueAt}:${t.code}"
+        }
         sp.edit().putString("due", s).apply()
     }
 
@@ -138,6 +160,33 @@ object Teams {
             val info = r.code?.let { YZ_TABLE[it] }
             if (sec != null) {
                 pendingIdle.remove(r.no)
+                // 1.0.14f（12-27 回归 1280×720 实测）：屏幕显示 00:00:00 时 due = now + 0 每帧都变 →
+                //   两帧确认（差 ≤2s）和快通道（|旧 due − 新 due| < 4s）永远过不了 → pendingDue 一直挂着 →
+                //   hasPending=true → 读全灯永远不亮、30 秒超时（读值其实全对）。
+                // 1.0.14g（小昼 12-27 定）：00:00:00 就是「到点」的信号 —— 游戏自己到点不提醒
+                //   （要在别处切一下回来才显示结束），这个 0 正好拿来交给 MonitorService 响铃。
+                //   → 写 dueAt = now（= 已到点·可收），不挂 pending，本轮仍算有结论（clock 非空）。
+                //   已经记成到点（old.dueAt <= now）就不重复写盘。
+                if (sec == 0) {
+                    pendingDue.remove(r.no)
+                    pendingCode.remove(r.no)
+                    if (!(old.arranged && old.dueAt <= now)) {
+                        map[r.no] = if (info != null)
+                            old.copy(
+                                dueAt = now, place = info.n, code = info.c, chapter = info.m,
+                                minutes = info.d, res = info.res, f = info.f, exp = info.exp
+                            )
+                        else if (old.code.isNotBlank())
+                            old.copy(dueAt = now)
+                        else old.copy(
+                            dueAt = now, minutes = 0, code = "", chapter = "",
+                            place = "远征进行中",
+                            res = emptyList(), f = 0, exp = 0 to 0
+                        )
+                        changed = true
+                    }
+                    continue
+                }
                 // 1.0.10c（小昼定）：时间可以先写；地名只认「具体地名」（code）才套数据。
                 // 只认出大区名（江户/战国的记忆）或没认出 → 不写区域名；旧数据里已有
                 // 具体地名的，保留原来那个，不拿区域名盖掉。
@@ -302,7 +351,38 @@ object Teams {
                 dueAt = due, place = yz.n, code = yz.c, chapter = yz.m,
                 minutes = yz.d, res = yz.res, f = yz.f, exp = yz.exp
             )
-        else old.copy(dueAt = due)
+        else if (old.code.isNotBlank())
+            // 没点地名：地名、资源留原来那个具体的
+            old.copy(dueAt = due)
+        else old.copy(
+            // 1.0.12f：原来从「在家 · 待机」改成有时间的远征时，place 还挂着「在家 · 待机」
+            // （calibrateTeam 只改 dueAt）—— 清成「远征进行中」，跟面板读到的没认出地名同一口径
+            dueAt = due, minutes = 0, code = "", chapter = "",
+            place = "远征进行中", res = emptyList(), f = 0, exp = 0 to 0
+        )
+        list = map.values.sortedBy { it.no }
+        persistDue()
+        return true
+    }
+
+    /**
+     * 1.0.12f（12-21 玩家报的 bug）：校准页把这一队存成「在家待机」。
+     *
+     * 原来校准只有「时/分/秒 ＋ 地名」——待机那队没有时间可填，只能填 00:00:00，
+     * 存完 dueAt = 截图那一刻，被当成「已到点 · 可收」，整条是假数据还一直响。
+     * 待机就写成跟面板读到待机时同一份：dueAt = -1（arranged=false）＋ place「在家 · 待机」。
+     */
+    fun setIdleTeam(no: Int): Boolean {
+        if (!initialized) return false
+        val map = list.associateBy { it.no }.toMutableMap()
+        val old = map[no] ?: return false
+        pendingDue.remove(no)
+        pendingCode.remove(no)
+        pendingIdle.remove(no)
+        map[no] = old.copy(
+            dueAt = -1L, minutes = 0, place = "在家 · 待机", code = "", chapter = "",
+            res = emptyList(), f = 0, exp = 0 to 0
+        )
         list = map.values.sortedBy { it.no }
         persistDue()
         return true
@@ -334,6 +414,22 @@ object Teams {
         map[no] = Team(no, "未安排", "", "", 0, -1L, emptyList(), 0, 0 to 0)
         list = map.values.sortedBy { it.no }
         persistDue()
+        return true
+    }
+
+    /**
+     * 1.0.14a（12-26 玩家要的）：一键清空计时器 —— 五队全回到刚装时的「未安排」。
+     * 只清这里：天守阁读数不受影响。清掉就是为了重读，监控照旧不用停；
+     * 清完闹钟/通知一起撤，免得旧闹钟在清空后还响。
+     */
+    fun clearAll(): Boolean {
+        if (!initialized) return false
+        pendingDue.clear()
+        pendingCode.clear()
+        pendingIdle.clear()
+        list = (1..5).map { Team(it, "未安排", "", "", 0, -1L, emptyList(), 0, 0 to 0) }
+        persistDue()
+        appCtx?.let { Alarms.rebuild(it) }
         return true
     }
 

@@ -28,15 +28,18 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -145,6 +148,18 @@ fun App() {
     // 1.0.12a：底部两页签（0 计时器 / 1 副官）＋ 副官里的子页（"self" 自学习 / "test" 测试读数）
     //          ＋ 全屏校准页（calNo=哪一队；calShot/calAt=从自学习/测试读数带过去的那一帧）
     var tab by remember { mutableStateOf(0) }
+    // 1.0.12h：天守阁（名字可改，副官里的入口跟着变）＋ 它自己的设置页
+    var tenshuName by remember { mutableStateOf(prefs.tenshuName) }
+    var tenshuSettings by remember { mutableStateOf(false) }
+    // 1.0.12i：副官也能改名；天守阁校准（校准列表 / 某一格的校准页）
+    var adjName by remember { mutableStateOf(prefs.adjutantName) }
+    var tenshuCalList by remember { mutableStateOf(false) }
+    var tenshuCal by remember { mutableStateOf<Int?>(null) }
+    // 1.0.12o：天守阁校准也带图（从自学习/测试读数/天守阁校准列表带过来）
+    var tenshuCalShot by remember { mutableStateOf<Bitmap?>(null) }
+    var tenshuCalAt by remember { mutableStateOf(0L) }
+    // 1.0.12j：样本页（自学习 → 样本入口）
+    var samplePage by remember { mutableStateOf(false) }
     var sub by remember { mutableStateOf<String?>(null) }
     var calNo by remember { mutableStateOf<Int?>(null) }
     var calShot by remember { mutableStateOf<Bitmap?>(null) }
@@ -169,11 +184,13 @@ fun App() {
     // 进程被杀后重开：界面还记着「监控中」，那后台就必须真的恢复，
     // 否则按钮说在监控、其实没有任何东西在跑 —— 比不响更坏。
     LaunchedEffect(Unit) {
-        if (prefs.monitoring) {
-            if (prefs.useService) MonitorService.start(ctx) else Alarms.scheduleAll(ctx)
-            // 悬浮按钮跟着回来；没权限就不代开，玩家自己关掉过就算了
-            if (FloatingService.canOverlay(ctx)) FloatingService.show(ctx)
-        }
+        // 1.0.12k：天守阁监管开关的内存镜像 —— 进程被杀重开后按 prefs 同步一次
+        Tenshu.monitoring = prefs.tenshuMonitoring
+        // 1.0.12o：天守阁读数存盘 —— 重开把上次读到的 6 格读回来
+        Tenshu.load(ctx)
+        // 1.0.12o：远征监控或天守阁监管任一开着 → 后台按设置起回来（常驻服务 or 闹钟）
+        //   悬浮按钮跟着回来；没权限就不代开，玩家自己关掉过就算了
+        if (prefs.monitoring || prefs.tenshuMonitoring) Tenshu.syncBackground(ctx)
     }
 
     // 从「悬浮窗权限」那个系统页面回来：给了就立刻把按钮放出来，不用他再点一次开始监控
@@ -190,14 +207,18 @@ fun App() {
         overlayAsked = false
     }
 
-    BackHandler(enabled = settings || opened != null || guide || calNo != null || sub != null || tab == 1) {
+    BackHandler(enabled = settings || opened != null || guide || calNo != null || sub != null || tab != 0 || tenshuSettings || tenshuCalList || tenshuCal != null || samplePage) {
         when {
+            samplePage -> samplePage = false
             settings -> settings = false
             guide && guideDoc != null -> guideDoc = null
             guide -> guide = false
             calNo != null -> { calNo = null; calShot = null; calAt = 0L }
             sub != null -> sub = null
             opened != null -> opened = null
+            tenshuCal != null -> { tenshuCal = null; tenshuCalShot = null; tenshuCalAt = 0L }
+            tenshuCalList -> tenshuCalList = false
+            tenshuSettings -> tenshuSettings = false
             else -> tab = 0
         }
     }
@@ -214,17 +235,25 @@ fun App() {
 
     fun startStop() {
         if (monitoring) {
-            if (prefs.useService) MonitorService.stop(ctx) else Alarms.cancelAll(ctx)
-            Notifier.cancelAll(ctx)
-            // 停监控就把画面读取一起停掉 —— 不然关了监控还在录屏，这是隐私问题
-            CaptureService.stop(ctx)
-            FloatingService.hide(ctx)
             prefs.monitoring = false
             monitoring = false
+            if (prefs.tenshuMonitoring) {
+                // 1.0.12o：天守阁监管还开着 → 只收远征这一侧，天守阁后台继续（按 useService 重排）
+                Tenshu.syncBackground(ctx)
+            } else {
+                if (prefs.useService) MonitorService.stop(ctx) else Alarms.cancelAll(ctx)
+                Notifier.cancelAll(ctx)
+                // 停监控就把画面读取一起停掉 —— 不然关了监控还在录屏，这是隐私问题
+                CaptureService.stop(ctx)
+                FloatingService.hide(ctx)
+            }
         } else {
             if (needPerm()) permLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             // 先把另一种方式的残留清掉：否则会出现「服务在跑 + 闹钟也在跑」，
             // 两条路各响一次，用户收到重复提醒（12-07 实测踩到）
+            // ⚠️ 1.0.12o：先把 monitoring 记为 true 再排（Alarms.scheduleAll 按它决定排不排远征）
+            prefs.monitoring = true
+            monitoring = true
             if (prefs.useService) {
                 Alarms.cancelAll(ctx)
                 MonitorService.start(ctx)
@@ -242,8 +271,6 @@ fun App() {
                     ).show()
                 }
             }
-            prefs.monitoring = true
-            monitoring = true
             // 监控起来了 → 把「读取状况」那颗按钮放出来。
             // 没权限就带他自己去开；开了回来会自动放出来（见上面那个 LaunchedEffect）。
             // ⛔ 这里绝不请求录屏 —— 录屏只在他点那颗按钮时才要。
@@ -282,6 +309,9 @@ fun App() {
             }
         }
 
+        // 1.0.12j：样本页（从自学习标题旁进）
+        samplePage -> SampleScreen(onBack = { samplePage = false })
+
         // 1.0.12a：全屏校准页（详情页「校准」、副官「校准」、自学习/测试读数都能进来）
         calNo != null -> CalibrateScreen(
             no = calNo!!,
@@ -290,16 +320,57 @@ fun App() {
             onBack = { calNo = null; calShot = null; calAt = 0L }
         )
 
+        // 1.0.12h：天守阁自己的设置页（名字 · 三类提醒开关 · 提前提醒）
+        tenshuSettings -> TenshuSettingsScreen(
+            prefs = prefs,
+            name = tenshuName,
+            onRename = { v ->
+                prefs.tenshuName = v
+                tenshuName = prefs.tenshuName
+            },
+            onBack = { tenshuSettings = false }
+        )
+
+        // 1.0.12i：天守阁校准 —— 某一格的校准页 / 校准列表（从副官进来；1.0.12o 起带图）
+        tenshuCal != null -> TenshuCalibrateScreen(
+            slot = tenshuCal!!,
+            shot = tenshuCalShot,
+            shotAt = tenshuCalAt,
+            onBack = { tenshuCal = null; tenshuCalShot = null; tenshuCalAt = 0L }
+        )
+
+        tenshuCalList -> TenshuCalListScreen(
+            name = tenshuName,
+            now = now,
+            onPick = { s, b, at ->
+                tenshuCalShot = b
+                tenshuCalAt = at
+                tenshuCal = s
+            },
+            onBack = { tenshuCalList = false }
+        )
+
         // 1.0.12a：副官里的自学习（全部读不出时用）
         sub == "self" -> SelfLearnScreen(
             onBack = { sub = null },
-            onFill = { no, bmp, at -> calShot = bmp; calAt = at; calNo = no }
+            onFill = { no, bmp, at -> calShot = bmp; calAt = at; calNo = no },
+            onSamples = { samplePage = true },
+            onFillTsh = { slot, bmp, at ->
+                tenshuCalShot = bmp
+                tenshuCalAt = at
+                tenshuCal = slot
+            }
         )
 
         // 1.0.12a：测试读数（选一张状况页截图试读）
         sub == "test" -> TestReadScreen(
             onBack = { sub = null },
-            onCalibrate = { no, bmp, at -> calShot = bmp; calAt = at; calNo = no }
+            onCalibrate = { no, bmp, at -> calShot = bmp; calAt = at; calNo = no },
+            onCalibrateTsh = { slot, bmp, at ->
+                tenshuCalShot = bmp
+                tenshuCalAt = at
+                tenshuCal = slot
+            }
         )
 
         // 详情页不能拿点进来那一刻的快照 —— 校准、识别写库之后都得看到新值。
@@ -309,15 +380,40 @@ fun App() {
             onCalibrate = { calShot = null; calAt = 0L; calNo = it }
         ) { opened = null }
 
+        // 1.0.12h：天守阁页（日课监管：内番 / 锻冶所 / 修复工场）
+        tab == 1 -> TenshuScreen(
+            name = tenshuName,
+            now = now,
+            prefs = prefs,
+            tab = tab,
+            onTab = { tab = it },
+            onSettings = { tenshuSettings = true },
+            onCalibrate = {
+                tenshuCalShot = null
+                tenshuCalAt = 0L
+                tenshuCal = it
+            },
+            adjName = adjName
+        )
+
         // 1.0.12a：副官页（工具都在这儿）
-        tab == 1 -> AdjutantScreen(
+        tab == 2 -> AdjutantScreen(
             tab = tab,
             onTab = { tab = it },
             onSelf = { sub = "self" },
             onTest = { sub = "test" },
             onCalibrate = { calShot = null; calAt = 0L; calNo = it },
             onGuide = { guide = true },
-            onSettings = { settings = true }
+            onSponsor = { guideDoc = GuideDocs.indexOfFirst { it.file == "快速赞助通道.md" }; guide = true },
+            onSettings = { settings = true },
+            tenshuName = tenshuName,
+            onTenshuSettings = { tenshuSettings = true },
+            adjName = adjName,
+            onAdjRename = { v ->
+                prefs.adjutantName = v
+                adjName = prefs.adjutantName
+            },
+            onTenshuCal = { tenshuCalList = true }
         )
 
         else -> HomeScreen(
@@ -330,7 +426,9 @@ fun App() {
             onGuide = { guide = true },
             onToggleMonitor = { startStop() },
             tab = tab,
-            onTab = { tab = it }
+            onTab = { tab = it },
+            tenshuName = tenshuName,
+            adjName = adjName
         )
     }
 }
@@ -350,6 +448,8 @@ fun HomeScreen(
     onToggleMonitor: () -> Unit,
     tab: Int = 0,
     onTab: (Int) -> Unit = {},
+    tenshuName: String = "天守阁",
+    adjName: String = "副官",
 ) {
     val sorted = remember(sortMode, now) {
         when (sortMode) {
@@ -359,6 +459,7 @@ fun HomeScreen(
         }
     }
     val inField = Teams.list.count { it.arranged }
+    var askClearAll by remember { mutableStateOf(false) }
     val ctx2 = LocalContext.current
     val ver = remember {
         runCatching {
@@ -384,6 +485,29 @@ fun HomeScreen(
                 Spacer(Modifier.width(10.dp))
                 Text("$inField 队在途", fontSize = 12.sp, color = DIM,
                     modifier = Modifier.padding(bottom = 7.dp))
+                // 1.0.12v（UI）：进设置才能找到「读取状况」太绕 —— 页头「N 队在途」旁边直接放一个入口
+                Spacer(Modifier.width(10.dp))
+                val readingNow = RecogState.running
+                Box(
+                    Modifier.padding(bottom = 4.dp)
+                        .background(
+                            if (readingNow) Color(0xFFFDF1F1) else Color(0xFFF1F5FF),
+                            RoundedCornerShape(12.dp)
+                        )
+                        .border(
+                            1.dp,
+                            if (readingNow) RED.copy(alpha = 0.55f) else BLUE.copy(alpha = 0.45f),
+                            RoundedCornerShape(12.dp)
+                        )
+                        .clickable { readStatusEntryClick(ctx2) }
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        if (readingNow) "停止读取" else "读取状况",
+                        fontSize = 11.sp,
+                        color = if (readingNow) RED else BLUE
+                    )
+                }
                 Spacer(Modifier.weight(1f))
                 Text("攻略", fontSize = 13.sp, color = BLUE,
                     modifier = Modifier
@@ -404,7 +528,18 @@ fun HomeScreen(
 
             Spacer(Modifier.height(if (compact) 10.dp else 13.dp))
 
-            SortSwitch(sortMode, compact, onSort)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                SortSwitch(sortMode, compact, onSort)
+                Spacer(Modifier.weight(1f))
+                // 1.0.14a（12-26 玩家要的）：一键清空计时器（只清本丸五队）；没数据时隐藏
+                val hasTeamsData = Teams.list.any { it.arranged || it.place != "未安排" }
+                if (hasTeamsData) {
+                    Text("清空", fontSize = 13.sp, color = RED,
+                        modifier = Modifier
+                            .clickable { askClearAll = true }
+                            .padding(horizontal = 8.dp, vertical = 6.dp))
+                }
+            }
 
             Spacer(Modifier.height(14.dp))
 
@@ -450,26 +585,58 @@ fun HomeScreen(
             }
 
             Spacer(Modifier.height(if (compact) 8.dp else 12.dp))
-            BottomTabBar(tab, onTab)
+            BottomTabBar(tab, onTab, tenshuName, adjName)
             Spacer(Modifier.height(if (compact) 8.dp else 10.dp))
         }
+    }
+
+    // 1.0.14a（12-26 玩家要的）：清空计时器 —— 先问一次，不能一点就没了
+    if (askClearAll) {
+        AlertDialog(
+            onDismissRequest = { askClearAll = false },
+            containerColor = CARD,
+            title = {
+                Text("清空计时器？", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = TXT)
+            },
+            text = {
+                Text("五队全部回到「未安排」：计时和记录都清掉。清空后照旧监控，重读能再读回来。天守阁读数不受影响。",
+                    fontSize = 13.sp, color = DIM)
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    Teams.clearAll()
+                    val panel = Panels.of(ctx2)
+                    for (no in 1..5) {
+                        panel.clearPending(no)
+                        Notifier.cancel(ctx2, 200 + no)
+                        Notifier.cancel(ctx2, 300 + no)
+                    }
+                    askClearAll = false
+                }) { Text("清空", color = RED, fontWeight = FontWeight.Medium) }
+            },
+            dismissButton = {
+                TextButton(onClick = { askClearAll = false }) { Text("算了", color = DIM) }
+            }
+        )
     }
 }
 
 /**
  * 1.0.12a：底部两页签 ——「计时器」｜「副官」。
+ * 1.0.12h：加上「天守阁」（名字可改，页签文字跟它走）——「计时器」｜「天守阁」｜「副官」。
  * 副官页上有「还没读全」提示时，副官那个键点一个小红点（读不全时提醒去填）。
  */
 @Composable
-fun BottomTabBar(tab: Int, onTab: (Int) -> Unit) {
+fun BottomTabBar(tab: Int, onTab: (Int) -> Unit, tenshuName: String = "天守阁", adjName: String = "副官") {
     val warn = needTeachNotice() || (RecogState.running && !RecogState.allDone)
+    val tabs = listOf("计时器", tenshuName, adjName)
     Row(
         Modifier.fillMaxWidth().height(52.dp)
             .background(CARD, RoundedCornerShape(16.dp))
             .border(1.dp, STROKE, RoundedCornerShape(16.dp))
             .padding(4.dp)
     ) {
-        listOf("计时器", "副官").forEachIndexed { i, label ->
+        tabs.forEachIndexed { i, label ->
             val on = tab == i
             Box(
                 Modifier.weight(1f).fillMaxHeight()
@@ -484,7 +651,7 @@ fun BottomTabBar(tab: Int, onTab: (Int) -> Unit) {
                         fontWeight = if (on) FontWeight.Bold else FontWeight.Normal,
                         color = if (on) BLUE else DIM
                     )
-                    if (i == 1 && warn) {
+                    if (i == 2 && warn) {
                         Spacer(Modifier.width(5.dp))
                         Box(Modifier.width(7.dp).height(7.dp)
                             .background(RED, RoundedCornerShape(4.dp)))
@@ -523,14 +690,16 @@ fun SortSwitch(mode: SortMode, compact: Boolean, onSort: (SortMode) -> Unit) {
 @Composable
 fun TeamRow(t: Team, now: Long, compact: Boolean, onClick: () -> Unit) {
     val remain = remainOf(t, now)
-    val empty = !t.arranged
+    val idle = t.isIdle
+    val empty = !t.arranged && !idle
+    val quiet = empty || idle
     val done = t.arranged && remain == 0
     val near = t.arranged && remain in 1..300
     val barColor = when { done -> RED; near -> AMBER; else -> BLUE }
     val pct = progressOf(t, now)
 
-    val bg = when { done -> CARD_HI; empty -> BG; else -> CARD }
-    val border = if (empty) BorderStroke(1.dp, BORDER) else null
+    val bg = when { done -> CARD_HI; quiet -> BG; else -> CARD }
+    val border = if (quiet) BorderStroke(1.dp, BORDER) else null
 
     Column(
         Modifier
@@ -546,7 +715,7 @@ fun TeamRow(t: Team, now: Long, compact: Boolean, onClick: () -> Unit) {
                 Text(teamName(t.no), fontSize = 11.sp, color = DIM)
                 Spacer(Modifier.height(2.dp))
                 Text(t.place, fontSize = (if (compact) 18 else 20).sp,
-                    fontWeight = FontWeight.Bold, color = if (empty) FAINT else TXT)
+                    fontWeight = FontWeight.Bold, color = if (quiet) FAINT else TXT)
 
                 // 1.0.8c：地名下面补一行「四-四 · 战国的记忆」（编号靠表查，不靠读画面）
                 val sub = listOfNotNull(
@@ -561,6 +730,9 @@ fun TeamRow(t: Team, now: Long, compact: Boolean, onClick: () -> Unit) {
                 if (empty) {
                     Spacer(Modifier.height(2.dp))
                     Text("点一下选目的地", fontSize = 11.sp, color = FAINT)
+                } else if (idle) {
+                    Spacer(Modifier.height(2.dp))
+                    Text("在家歇着 · 没出门", fontSize = 11.sp, color = FAINT)
                 } else {
                     Spacer(Modifier.height(if (sub.isNotBlank()) 8.dp else 10.dp))
                     Box(
@@ -582,6 +754,8 @@ fun TeamRow(t: Team, now: Long, compact: Boolean, onClick: () -> Unit) {
             Column(horizontalAlignment = Alignment.End) {
                 if (empty) {
                     Text("＋", fontSize = 24.sp, color = FAINT)
+                } else if (idle) {
+                    Text("待机", fontSize = 12.sp, color = FAINT)
                 } else {
                     Text(fmtClock(remain), fontSize = (if (compact) 22 else 25).sp,
                         fontFamily = FontFamily.Monospace,
@@ -605,6 +779,7 @@ fun TeamRow(t: Team, now: Long, compact: Boolean, onClick: () -> Unit) {
 @Composable
 fun DetailScreen(t: Team, now: Long, monitoring: Boolean, onCalibrate: (Int) -> Unit, onBack: () -> Unit) {
     val remain = remainOf(t, now)
+    val idle = t.isIdle
     val done = t.arranged && remain == 0
     val pct = progressOf(t, now)
     var showYz by remember { mutableStateOf(false) }
@@ -639,64 +814,81 @@ fun DetailScreen(t: Team, now: Long, monitoring: Boolean, onCalibrate: (Int) -> 
             Text(t.place, fontSize = (if (compact) 28 else 32).sp,
                 fontWeight = FontWeight.Bold, color = TXT)
             Spacer(Modifier.height(4.dp))
-            Text(
-                listOfNotNull(
+            if (!idle) {
+                val sub = listOfNotNull(
                     yzSerial(t.code).takeIf { t.code.isNotBlank() },
                     t.chapter.takeIf { it.isNotBlank() },
                     if (t.minutes > 0) "单程 ${t.minutes} 分钟" else "单程未知"
-                ).joinToString(" · "),
-                fontSize = 12.sp, color = DIM
-            )
+                ).joinToString(" · ")
+                if (sub.isNotBlank()) Text(sub, fontSize = 12.sp, color = DIM)
+            }
 
             Spacer(Modifier.height(16.dp))
 
-            Column(
-                Modifier.fillMaxWidth()
-                    .background(if (done) CARD_HI else CARD, RoundedCornerShape(16.dp))
-                    .padding(16.dp)
-            ) {
-                Row {
-                    Column(Modifier.weight(1f)) {
-                        Text("剩余", fontSize = 11.sp, color = DIM)
-                        Spacer(Modifier.height(3.dp))
-                        Text(fmtClock(remain), fontSize = (if (compact) 34 else 38).sp,
-                            fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold,
-                            color = if (done) RED else TXT)
-                    }
-                    Column(horizontalAlignment = Alignment.End) {
-                        Text("到点", fontSize = 11.sp, color = DIM)
-                        Spacer(Modifier.height(3.dp))
-                        Text(if (done) "现在可收" else "${etaOf(t.dueAt)} 收",
-                            fontSize = 14.sp, fontWeight = FontWeight.Medium,
-                            color = if (done) RED else DIM)
-                    }
+            if (idle) {
+                // 1.0.12f：待机不是「剩余 00:00:00」——它根本没出门，不跑倒计时
+                Column(
+                    Modifier.fillMaxWidth()
+                        .background(CARD, RoundedCornerShape(16.dp))
+                        .padding(16.dp)
+                ) {
+                    Text("在家待机", fontSize = (if (compact) 24 else 28).sp,
+                        fontWeight = FontWeight.Bold, color = DIM)
+                    Spacer(Modifier.height(4.dp))
+                    Text("这一队没有在远征：不用等倒计时，也不会响提醒。",
+                        fontSize = 12.sp, color = FAINT)
                 }
-                Spacer(Modifier.height(14.dp))
-                Box(Modifier.fillMaxWidth().height(6.dp)
-                    .background(BARBG, RoundedCornerShape(3.dp))) {
-                    Box(Modifier.fillMaxWidth(pct).height(6.dp)
-                        .background(if (done) RED else BLUE, RoundedCornerShape(3.dp)))
+            } else {
+                Column(
+                    Modifier.fillMaxWidth()
+                        .background(if (done) CARD_HI else CARD, RoundedCornerShape(16.dp))
+                        .padding(16.dp)
+                ) {
+                    Row {
+                        Column(Modifier.weight(1f)) {
+                            Text("剩余", fontSize = 11.sp, color = DIM)
+                            Spacer(Modifier.height(3.dp))
+                            Text(fmtClock(remain), fontSize = (if (compact) 34 else 38).sp,
+                                fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold,
+                                color = if (done) RED else TXT)
+                        }
+                        Column(horizontalAlignment = Alignment.End) {
+                            Text("到点", fontSize = 11.sp, color = DIM)
+                            Spacer(Modifier.height(3.dp))
+                            Text(if (done) "现在可收" else "${etaOf(t.dueAt)} 收",
+                                fontSize = 14.sp, fontWeight = FontWeight.Medium,
+                                color = if (done) RED else DIM)
+                        }
+                    }
+                    Spacer(Modifier.height(14.dp))
+                    Box(Modifier.fillMaxWidth().height(6.dp)
+                        .background(BARBG, RoundedCornerShape(3.dp))) {
+                        Box(Modifier.fillMaxWidth(pct).height(6.dp)
+                            .background(if (done) RED else BLUE, RoundedCornerShape(3.dp)))
+                    }
                 }
             }
 
             Spacer(Modifier.height(6.dp))
             Spacer(Modifier.height(6.dp))
-            Row(
-                Modifier.fillMaxWidth().clickable { showYz = true }.padding(vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    when {
-                        t.code.isNotBlank() -> "目的地：${t.place}"
-                        t.arranged -> "没认出这队在哪？点一下告诉我"
-                        else -> "这队去哪？"
-                    },
-                    fontSize = 12.sp, color = FAINT, modifier = Modifier.weight(1f)
-                )
-                Text(
-                    if (t.code.isNotBlank()) "改" else "指定",
-                    fontSize = 13.sp, color = BLUE, fontWeight = FontWeight.Medium
-                )
+            if (!idle) {
+                Row(
+                    Modifier.fillMaxWidth().clickable { showYz = true }.padding(vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        when {
+                            t.code.isNotBlank() -> "目的地：${t.place}"
+                            t.arranged -> "没认出这队在哪？点一下告诉我"
+                            else -> "这队去哪？"
+                        },
+                        fontSize = 12.sp, color = FAINT, modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        if (t.code.isNotBlank()) "改" else "指定",
+                        fontSize = 13.sp, color = BLUE, fontWeight = FontWeight.Medium
+                    )
+                }
             }
 
             Row(
@@ -704,7 +896,11 @@ fun DetailScreen(t: Team, now: Long, monitoring: Boolean, onCalibrate: (Int) -> 
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    if (t.arranged) "时间对不上？手动校准一下" else "这一队还没安排远征",
+                    when {
+                        t.arranged -> "时间对不上？手动校准一下"
+                        idle -> "这队其实出门了？手动校准一下"
+                        else -> "这一队还没安排远征"
+                    },
                     fontSize = 12.sp, color = FAINT, modifier = Modifier.weight(1f)
                 )
                 Text("校准", fontSize = 13.sp, color = BLUE, fontWeight = FontWeight.Medium)
@@ -722,40 +918,42 @@ fun DetailScreen(t: Team, now: Long, monitoring: Boolean, onCalibrate: (Int) -> 
                 }
             }
 
-            Spacer(Modifier.height(14.dp))
-            Text("收获", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = TXT)
-            Spacer(Modifier.height(8.dp))
-            TableHead("成功", "大成功")
+            if (!idle) {
+                Spacer(Modifier.height(14.dp))
+                Text("收获", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = TXT)
+                Spacer(Modifier.height(8.dp))
+                TableHead("成功", "大成功")
 
-            if (t.res.isEmpty()) {
-                TableRow("—", "—", "—", false)
-            } else {
-                t.res.forEach { r -> TableRow(r.name, "${r.ok}", "${r.big}", true) }
+                if (t.res.isEmpty()) {
+                    TableRow("—", "—", "—", false)
+                } else {
+                    t.res.forEach { r -> TableRow(r.name, "${r.ok}", "${r.big}", true) }
+                }
+
+                Spacer(Modifier.height(14.dp))
+                Text("大成功时才会掉", fontSize = 11.sp, color = DIM)
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    Modifier.fillMaxWidth().background(CARD, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("委托符", fontSize = 14.sp, color = TXT, modifier = Modifier.weight(1f))
+                    Text(if (t.f > 0) "× ${t.f}" else "本图不掉",
+                        fontSize = 13.sp, color = if (t.f > 0) RED else FAINT)
+                }
+
+                Spacer(Modifier.height(20.dp))
+                Text("经验", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = TXT)
+                Spacer(Modifier.height(8.dp))
+                TableHead("成功", "大成功")
+                TableRow("审神者", "${t.exp.first}", "${t.exp.first * 2}", true)
+                TableRow("刀剑（每把）", "${t.exp.second}", "${t.exp.second}", false)
+
+                Spacer(Modifier.height(14.dp))
+                Text("数值取自远征查询小工具 data.js（资源为大成功值）", fontSize = 11.sp, color = FAINT)
+                Text("成功值 = 大成功 ÷ 1.5 取整；审神者经验 ×2、刀剑经验不变", fontSize = 11.sp, color = FAINT)
             }
-
-            Spacer(Modifier.height(14.dp))
-            Text("大成功时才会掉", fontSize = 11.sp, color = DIM)
-            Spacer(Modifier.height(6.dp))
-            Row(
-                Modifier.fillMaxWidth().background(CARD, RoundedCornerShape(12.dp))
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("委托符", fontSize = 14.sp, color = TXT, modifier = Modifier.weight(1f))
-                Text(if (t.f > 0) "× ${t.f}" else "本图不掉",
-                    fontSize = 13.sp, color = if (t.f > 0) RED else FAINT)
-            }
-
-            Spacer(Modifier.height(20.dp))
-            Text("经验", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = TXT)
-            Spacer(Modifier.height(8.dp))
-            TableHead("成功", "大成功")
-            TableRow("审神者", "${t.exp.first}", "${t.exp.first * 2}", true)
-            TableRow("刀剑（每把）", "${t.exp.second}", "${t.exp.second}", false)
-
-            Spacer(Modifier.height(14.dp))
-            Text("数值取自远征查询小工具 data.js（资源为大成功值）", fontSize = 11.sp, color = FAINT)
-            Text("成功值 = 大成功 ÷ 1.5 取整；审神者经验 ×2、刀剑经验不变", fontSize = 11.sp, color = FAINT)
 
             Spacer(Modifier.height(20.dp))
             val ctx = LocalContext.current
@@ -947,10 +1145,19 @@ fun AdjutantScreen(
     onTest: () -> Unit,
     onCalibrate: (Int) -> Unit,
     onGuide: () -> Unit,
+    onSponsor: () -> Unit = {},
     onSettings: () -> Unit,
+    tenshuName: String = "天守阁",
+    onTenshuSettings: () -> Unit = {},
+    adjName: String = "副官",
+    onAdjRename: (String) -> Unit = {},
+    onTenshuCal: () -> Unit = {},
 ) {
     val ctx = LocalContext.current
     var showPerm by remember { mutableStateOf(false) }
+    // 1.0.12i：副官改名
+    var showRename by remember { mutableStateOf(false) }
+    var draft by remember { mutableStateOf(adjName) }
     val missing = teamsMissing()
     val notice = needTeachNotice()
     val ver = remember {
@@ -965,12 +1172,22 @@ fun AdjutantScreen(
         val side: Dp = if (compact) 16.dp else 22.dp
         Column(Modifier.fillMaxHeight().widthIn(max = 520.dp).padding(horizontal = side)) {
             Spacer(Modifier.height(if (compact) 24.dp else 32.dp))
-            Text("副官", fontSize = (if (compact) 24 else 28).sp, fontWeight = FontWeight.Bold, color = TXT)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(adjName, fontSize = (if (compact) 24 else 28).sp,
+                    fontWeight = FontWeight.Bold, color = TXT)
+                Spacer(Modifier.width(8.dp))
+                Text("改名", fontSize = 12.sp, color = BLUE,
+                    modifier = Modifier
+                        .clickable { draft = adjName; showRename = true }
+                        .padding(horizontal = 6.dp, vertical = 6.dp))
+            }
             Spacer(Modifier.height(3.dp))
             Text("工具都在这儿 · 读不出、校准、权限", fontSize = 12.sp, color = DIM)
             Spacer(Modifier.height(12.dp))
 
-            Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+            // 1.0.13：副官页下面那片空白右下角放一颗「赞助我们」→ 12-28 改：放大，点开攻略《快速赞助通道》
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
                 if (notice) {
                     Column(
                         Modifier.fillMaxWidth()
@@ -1047,16 +1264,70 @@ fun AdjutantScreen(
                     Spacer(Modifier.width(8.dp))
                     AdjTool("攻略", "使用教程", Modifier.weight(1f)) { onGuide() }
                     Spacer(Modifier.width(8.dp))
-                    AdjTool("设置", "铃声·模式", Modifier.weight(1f)) { onSettings() }
+                    AdjTool("远征设置", "铃声·模式", Modifier.weight(1f)) { onSettings() }
+                }
+                Spacer(Modifier.height(8.dp))
+                // 1.0.12h：天守阁自己的设置页入口 —— 文字跟着名字走（改名后这里是「新名字 设置」）
+                AdjTool("$tenshuName 设置", "名字·三类提醒·提前提醒", Modifier.fillMaxWidth()) {
+                    onTenshuSettings()
+                }
+                Spacer(Modifier.height(8.dp))
+                // 1.0.12i：天守阁校准入口（6 个位置 · 时间 / 空闲）
+                AdjTool("$tenshuName 校准", "6 个位置 · 时间 / 空闲", Modifier.fillMaxWidth()) {
+                    onTenshuCal()
                 }
                 Spacer(Modifier.height(12.dp))
                 Text("关于 · 鸣家工具屋 v$ver", fontSize = 11.sp, color = FAINT)
                 Spacer(Modifier.height(12.dp))
             }
+            Box(
+                Modifier.align(Alignment.BottomEnd).padding(end = 2.dp, bottom = 6.dp)
+                    .background(CARD, RoundedCornerShape(14.dp))
+                    .border(1.dp, BLUE, RoundedCornerShape(14.dp))
+                    .clickable { onSponsor() }
+                    .padding(horizontal = 18.dp, vertical = 12.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("赞助我们", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = BLUE)
+            }
+            }
 
-            BottomTabBar(tab, onTab)
+            BottomTabBar(tab, onTab, tenshuName, adjName)
             Spacer(Modifier.height(if (compact) 8.dp else 10.dp))
         }
+    }
+
+    // 1.0.12i：副官改名弹窗（最多 8 字；留空回落「副官」）
+    if (showRename) {
+        AlertDialog(
+            onDismissRequest = { showRename = false },
+            containerColor = CARD,
+            title = { Text("给副官起个名字", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = TXT) },
+            text = {
+                Column {
+                    Text("最多 8 个字；留空就还是「副官」。页签和这页标题一起跟着改。",
+                        fontSize = 12.sp, color = DIM)
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = draft,
+                        onValueChange = { if (it.length <= 8) draft = it },
+                        singleLine = true,
+                        placeholder = { Text("副官") }
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val v = draft.trim().ifBlank { "副官" }
+                    onAdjRename(v)
+                    showRename = false
+                    android.widget.Toast.makeText(ctx, "改好了：$v", android.widget.Toast.LENGTH_SHORT).show()
+                }) { Text("改好了", color = BLUE) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRename = false }) { Text("不改了", color = DIM) }
+            }
+        )
     }
 
     if (showPerm) {
@@ -1104,6 +1375,11 @@ fun CalibrateScreen(no: Int, shot: Bitmap?, shotAt: Long, onBack: () -> Unit) {
     var mm by remember { mutableStateOf(((remain % 3600) / 60).coerceIn(0, 59)) }
     var ss by remember { mutableStateOf((remain % 60).coerceIn(0, 59)) }
     var code by remember { mutableStateOf(t?.code ?: "") }
+    // 1.0.12f（12-21 玩家报的 bug）：待机那队没有时间可填，原来只能填 00:00:00 → 变成假倒计时。
+    // 这里给一个「在家待机」选项；默认状态跟这一队现有数据一致（本来就是待机就勾上）。
+    var idle by remember { mutableStateOf(t != null && !t.arranged && t.place == "在家 · 待机") }
+    // 1.0.12j：这次校准刚存的样本（非空 → 弹框；填错了能清掉这次、留本页重填）
+    var savedNow by remember { mutableStateOf<List<String>?>(null) }
     val groups = remember { YZ_TABLE.values.sortedBy { it.c }.groupBy { it.m } }
 
     BoxWithConstraints(
@@ -1123,7 +1399,7 @@ fun CalibrateScreen(no: Int, shot: Bitmap?, shotAt: Long, onBack: () -> Unit) {
                 Text("校准 · ${teamName(no)}", fontSize = 14.sp, color = DIM)
             }
             Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
-                Text("对着截图把这一队的时间和地点选对",
+                Text("对着截图把这一队的时间和地点选对（是待机就点「在家待机」）",
                     fontSize = 16.sp, fontWeight = FontWeight.Bold, color = TXT)
                 Spacer(Modifier.height(4.dp))
                 Text("时间照截图上一模一样地拨（时:分:秒）；地点点选。存完这一队立刻写对，下次就认得。",
@@ -1137,6 +1413,28 @@ fun CalibrateScreen(no: Int, shot: Bitmap?, shotAt: Long, onBack: () -> Unit) {
                     Text("这次没有截图 —— 直接照游戏里那一队显示的时间填。", fontSize = 11.sp, color = FAINT)
                 }
                 Spacer(Modifier.height(12.dp))
+                // 1.0.12f：待机选项（玩家报的：待机队没有时间，原来只能填 00:00:00）
+                Row(
+                    Modifier.fillMaxWidth()
+                        .background(if (idle) Color(0xFFEAF0FF) else CARD, RoundedCornerShape(12.dp))
+                        .border(1.dp, if (idle) BLUE else STROKE, RoundedCornerShape(12.dp))
+                        .clickable { idle = !idle }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("这一队在家待机", fontSize = 14.sp,
+                            fontWeight = if (idle) FontWeight.Bold else FontWeight.Normal,
+                            color = if (idle) BLUE else TXT)
+                        Text("不在远征 · 没有倒计时", fontSize = 11.sp, color = DIM)
+                    }
+                    if (idle) Text("已选", fontSize = 11.sp, color = BLUE)
+                }
+                Spacer(Modifier.height(10.dp))
+                if (idle) {
+                    Text("存完这一队显示「在家 · 待机」，不再倒计时，也不响提醒。", fontSize = 11.sp, color = DIM)
+                    Spacer(Modifier.height(10.dp))
+                } else {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     StepCol("时", hh, 0, 23) { hh = it }
                     Spacer(Modifier.width(6.dp))
@@ -1171,35 +1469,84 @@ fun CalibrateScreen(no: Int, shot: Bitmap?, shotAt: Long, onBack: () -> Unit) {
                     Spacer(Modifier.height(6.dp))
                 }
                 Spacer(Modifier.height(10.dp))
+                }
             }
             Button(
                 onClick = {
-                    val clock = "%02d%02d%02d".format(hh, mm, ss)
-                    val codeArg = code.ifBlank { null }
-                    Teams.calibrateTeam(no, hh, mm, ss, at, codeArg)
-                    val learned = if (bmp != null) runCatching {
-                        panel.learnFromShot(bmp, no, clock, codeArg)
-                    }.getOrDefault(false) else false
-                    YzLog.d("YZ", "CAL 行$no $clock code=${codeArg ?: "-"} 学样本=$learned shotAt=$at")
-                    onBack()
+                    if (idle) {
+                        Teams.setIdleTeam(no)
+                        YzLog.d("YZ", "CAL 行$no 待机")
+                        onBack()
+                    } else {
+                        val clock = "%02d%02d%02d".format(hh, mm, ss)
+                        val codeArg = code.ifBlank { null }
+                        Teams.calibrateTeam(no, hh, mm, ss, at, codeArg)
+                        val saved = if (bmp != null) runCatching {
+                            panel.learnFromShot(bmp, no, clock, codeArg)
+                        }.getOrDefault(emptyList()) else emptyList()
+                        YzLog.d("YZ", "CAL 行$no $clock code=${codeArg ?: "-"} 学样本=${saved.size} shotAt=$at")
+                        if (saved.isEmpty()) onBack() else savedNow = saved
+                    }
                 },
                 modifier = Modifier.fillMaxWidth().height(50.dp),
                 shape = RoundedCornerShape(25.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = BLUE)
-            ) { Text("照这个校准", fontSize = 16.sp, color = Color.White) }
+            ) { Text(if (idle) "存为待机" else "照这个校准", fontSize = 16.sp, color = Color.White) }
             Spacer(Modifier.height(12.dp))
+        }
+        // 1.0.12j：这次样本已存 → 提示；填错了能清掉这次、留本页重填
+        savedNow?.let { list ->
+            val dn = list.count { it.startsWith("digit_rows/") }
+            val nn = list.count { it.startsWith("name_rows/") }
+            AlertDialog(
+                onDismissRequest = {},
+                title = { Text("这次样本已存好", fontSize = 16.sp, color = TXT) },
+                text = {
+                    Column {
+                        Text("共 ${list.size} 条" +
+                            (if (dn > 0) " · 数字 $dn 条" else "") +
+                            (if (nn > 0) " · 地名 $nn 条" else ""),
+                            fontSize = 13.sp, color = TXT)
+                        Spacer(Modifier.height(6.dp))
+                        Text("要是填错了，现在就能把这次存的清掉，留在这一页重填。",
+                            fontSize = 12.sp, color = DIM)
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { savedNow = null; onBack() }) {
+                        Text("好了", fontSize = 14.sp, color = BLUE)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = {
+                        val n = panel.deleteSamples(list)
+                        YzLog.d("YZ", "CAL 行$no 清掉这次样本 $n 条")
+                        savedNow = null
+                    }) {
+                        Text("清掉这次、重填", fontSize = 14.sp, color = RED)
+                    }
+                }
+            )
         }
     }
 }
 
 /** 自学习页：五张图轮着留一队在家；对着截图逐队填（没读出的点它进去填） */
 @Composable
-fun SelfLearnScreen(onBack: () -> Unit, onFill: (Int, Bitmap, Long) -> Unit) {
+fun SelfLearnScreen(
+    onBack: () -> Unit,
+    onFill: (Int, Bitmap, Long) -> Unit,
+    onSamples: () -> Unit = {},
+    onFillTsh: (Int, Bitmap, Long) -> Unit = { _, _, _ -> },
+) {
     val ctx = LocalContext.current
     val panel = remember { Panels.of(ctx) }
+    // 1.0.12o：同一张状况页截图，右栏（天守阁日课）也一起试读
+    val tshReader = remember { TenshuReader(ctx) }
     var step by remember { mutableStateOf(0) }
     var bmp by remember { mutableStateOf<Bitmap?>(null) }
     var rows by remember { mutableStateOf<List<PanelReader.Row>?>(null) }
+    var tCells by remember { mutableStateOf<List<TenshuReader.Cell>?>(null) }
     var at by remember { mutableStateOf(0L) }
     var tried by remember { mutableStateOf(false) }
 
@@ -1207,6 +1554,7 @@ fun SelfLearnScreen(onBack: () -> Unit, onFill: (Int, Bitmap, Long) -> Unit) {
         bmp = b
         at = whenAt
         rows = runCatching { panel.read(b) }.getOrNull()
+        tCells = runCatching { tshReader.read(b) }.getOrNull()
         tried = true
     }
 
@@ -1228,12 +1576,19 @@ fun SelfLearnScreen(onBack: () -> Unit, onFill: (Int, Bitmap, Long) -> Unit) {
         Column(Modifier.fillMaxHeight().widthIn(max = 520.dp).padding(horizontal = side)) {
             Spacer(Modifier.height(16.dp))
             Row(
-                Modifier.clickable { onBack() }.padding(vertical = 6.dp),
+                Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("‹", fontSize = 26.sp, color = TXT, fontWeight = FontWeight.Bold)
-                Spacer(Modifier.width(6.dp))
-                Text("自学习 · 教它认字", fontSize = 14.sp, color = DIM)
+                Row(Modifier.weight(1f).clickable { onBack() }.padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text("‹", fontSize = 26.sp, color = TXT, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.width(6.dp))
+                    Text("自学习 · 教它认字", fontSize = 14.sp, color = DIM)
+                }
+                // 1.0.12j：样本入口（看 / 删本机学到的样本）
+                TextButton(onClick = { onSamples() }) {
+                    Text("样本 · 已学 ${panel.localSampleList().size} 条", fontSize = 12.sp, color = BLUE)
+                }
             }
             Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
                 Text("第 ${step + 1} 张 / 共 5 张", fontSize = 18.sp,
@@ -1271,6 +1626,30 @@ fun SelfLearnScreen(onBack: () -> Unit, onFill: (Int, Bitmap, Long) -> Unit) {
                             }
                         }
                     }
+                    // 1.0.12o：右栏（内番 / 锻刀 / 修复）也一起读
+                    Spacer(Modifier.height(8.dp))
+                    Text("右栏 · 内番 / 锻刀 / 修复（点一格带这张图去校准）",
+                        fontSize = 12.sp, color = DIM)
+                    Spacer(Modifier.height(4.dp))
+                    if (tCells == null) {
+                        Text("右栏没认出来（锚点没对上 / 不是「状况」页）",
+                            fontSize = 12.sp, color = RED)
+                    } else {
+                        tCells!!.forEach { c ->
+                            Row(
+                                Modifier.fillMaxWidth()
+                                    .clickable { bmp?.let { onFillTsh(c.slot, it, at) } }
+                                    .padding(vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(Tenshu.SLOT_NAMES[c.slot], fontSize = 12.sp, color = DIM,
+                                    modifier = Modifier.width(76.dp))
+                                Text(tshCellText(c), fontSize = 13.sp, color = TXT)
+                                Spacer(Modifier.weight(1f))
+                                Text("校准 ›", fontSize = 11.sp, color = BLUE)
+                            }
+                        }
+                    }
                     Spacer(Modifier.height(10.dp))
                     Text("哪一队没读出？点它进去填（对着这张截图）", fontSize = 12.sp, color = DIM)
                     Spacer(Modifier.height(6.dp))
@@ -1291,14 +1670,14 @@ fun SelfLearnScreen(onBack: () -> Unit, onFill: (Int, Bitmap, Long) -> Unit) {
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (step > 0) {
-                    TextButton(onClick = { step--; bmp = null; rows = null; tried = false }) {
+                    TextButton(onClick = { step--; bmp = null; rows = null; tCells = null; tried = false }) {
                         Text("‹ 上一张", fontSize = 13.sp, color = DIM)
                     }
                 }
                 Spacer(Modifier.weight(1f))
                 if (step < 4) {
                     Button(
-                        onClick = { step++; bmp = null; rows = null; tried = false },
+                        onClick = { step++; bmp = null; rows = null; tCells = null; tried = false },
                         shape = RoundedCornerShape(20.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = BLUE)
                     ) { Text("下一张：只留${teamName(step + 2)}在家 ›", fontSize = 13.sp, color = Color.White) }
@@ -1309,13 +1688,208 @@ fun SelfLearnScreen(onBack: () -> Unit, onFill: (Int, Bitmap, Long) -> Unit) {
     }
 }
 
-/** 测试读数页：选一张状况页截图试读，列出五队结果；没读出的点它去校准 */
+/** 1.0.12j：样本页 —— 看 / 删本机学到的数字与地名样本（内置模板不在内） */
 @Composable
-fun TestReadScreen(onBack: () -> Unit, onCalibrate: (Int, Bitmap, Long) -> Unit) {
+fun SampleScreen(onBack: () -> Unit) {
     val ctx = LocalContext.current
     val panel = remember { Panels.of(ctx) }
+    var list by remember { mutableStateOf(panel.localSampleList()) }
+    var msg by remember { mutableStateOf("") }
+    var askTitle by remember { mutableStateOf<String?>(null) }
+    var askDesc by remember { mutableStateOf("") }
+    var askRels by remember { mutableStateOf<List<String>>(emptyList()) }
+    val thumbs = remember(list) {
+        list.associate { s ->
+            s.rel to runCatching {
+                BitmapFactory.decodeFile(java.io.File(ctx.filesDir, "${s.dir}/${s.name}").absolutePath)
+            }.getOrNull()
+        }
+    }
+
+    fun del(rels: List<String>) {
+        val n = panel.deleteSamples(rels)
+        list = panel.localSampleList()
+        msg = "已删 $n 条"
+    }
+    fun ask(title: String, desc: String, rels: List<String>) {
+        askTitle = title; askDesc = desc; askRels = rels
+    }
+    fun label(s: PanelReader.SampleFile): String =
+        if (s.auto) "自动" else if (s.early) "早期" else "手动"
+
+    BoxWithConstraints(
+        Modifier.fillMaxSize().background(BG).systemBarsPadding(),
+        contentAlignment = Alignment.TopCenter
+    ) {
+        val compact = maxWidth < 372.dp
+        val side: Dp = if (compact) 16.dp else 22.dp
+        Column(Modifier.fillMaxHeight().widthIn(max = 520.dp).padding(horizontal = side)) {
+            Spacer(Modifier.height(16.dp))
+            Row(
+                Modifier.clickable { onBack() }.padding(vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("‹", fontSize = 26.sp, color = TXT, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.width(6.dp))
+                Text("样本 · 本机学的 ${list.size} 条", fontSize = 14.sp, color = DIM)
+            }
+            Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                Text("这些都是这台手机自己学的。哪条看着不对就删掉它——删完立刻重读，不会再拿它比对。",
+                    fontSize = 12.sp, color = DIM)
+                if (msg.isNotEmpty()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(msg, fontSize = 12.sp, color = BLUE)
+                }
+                Spacer(Modifier.height(8.dp))
+                if (list.isEmpty()) {
+                    Text("本机还没有学的样本。", fontSize = 13.sp, color = FAINT)
+                } else {
+                    // ---- 数字样本 0–9 ----
+                    Text("数字样本", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TXT)
+                    Spacer(Modifier.height(2.dp))
+                    Text("数字 0–9 远征与天守阁共用一套；自动的每个数字最多 4 张，手动教的不占名额。",
+                        fontSize = 10.sp, color = FAINT)
+                    Spacer(Modifier.height(6.dp))
+                    val grp = list.filter { it.dir == "digit_rows" }.groupBy { it.key }.toSortedMap()
+                    if (grp.isEmpty()) Text("没有数字样本", fontSize = 12.sp, color = FAINT)
+                    for ((k, items) in grp) {
+                        Column(
+                            Modifier.fillMaxWidth().padding(bottom = 8.dp)
+                                .background(CARD, RoundedCornerShape(12.dp))
+                                .border(1.dp, STROKE, RoundedCornerShape(12.dp))
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("数字 $k · ${items.size} 张", fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold, color = TXT)
+                                Spacer(Modifier.weight(1f))
+                                Text("清空这个数字", fontSize = 11.sp, color = RED,
+                                    modifier = Modifier.clickable {
+                                        ask("清空数字 $k 的样本？",
+                                            "这会删掉这个数字的 ${items.size} 条本机样本；内置模板不动。",
+                                            items.map { it.rel })
+                                    }.padding(vertical = 4.dp, horizontal = 4.dp))
+                            }
+                            Spacer(Modifier.height(4.dp))
+                            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                                for (s in items) {
+                                    val b = thumbs[s.rel]
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        modifier = Modifier.padding(end = 10.dp)
+                                    ) {
+                                        if (b != null) {
+                                            Image(bitmap = b.asImageBitmap(), contentDescription = "样本",
+                                                modifier = Modifier.size(34.dp), contentScale = ContentScale.Fit)
+                                        } else {
+                                            Spacer(Modifier.size(34.dp))
+                                        }
+                                        Text(label(s), fontSize = 9.sp, color = DIM)
+                                        Text("删这条", fontSize = 11.sp, color = RED,
+                                            modifier = Modifier.clickable {
+                                                ask("删掉这条样本？",
+                                                    "数字 $k 的 1 条（${label(s)}）。删后不会再拿它比对。",
+                                                    listOf(s.rel))
+                                            }.padding(2.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // ---- 地名样本 ----
+                    Spacer(Modifier.height(6.dp))
+                    Text("地名样本", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TXT)
+                    Spacer(Modifier.height(2.dp))
+                    Text("按远征编号各存一条；自动的每个编号最多 1 张。", fontSize = 10.sp, color = FAINT)
+                    Spacer(Modifier.height(6.dp))
+                    val names = list.filter { it.dir == "name_rows" }
+                    if (names.isEmpty()) Text("没有地名样本", fontSize = 12.sp, color = FAINT)
+                    for (s in names) {
+                        val b = thumbs[s.rel]
+                        Row(
+                            Modifier.fillMaxWidth().padding(bottom = 6.dp)
+                                .background(CARD, RoundedCornerShape(10.dp))
+                                .border(1.dp, STROKE, RoundedCornerShape(10.dp))
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (b != null) {
+                                Image(bitmap = b.asImageBitmap(), contentDescription = "地名样本",
+                                    modifier = Modifier.width(96.dp).height(22.dp),
+                                    contentScale = ContentScale.Fit)
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text("${s.key} · ${YZ_TABLE[s.key]?.n ?: "未知名"}",
+                                    fontSize = 12.sp, color = TXT)
+                                Text(label(s), fontSize = 10.sp, color = DIM)
+                            }
+                            Text("删这条", fontSize = 11.sp, color = RED,
+                                modifier = Modifier.clickable {
+                                    ask("删掉这条地名样本？",
+                                        "${s.key}（${label(s)}）这一条。删后这一行不再拿它比对。",
+                                        listOf(s.rel))
+                                }.padding(4.dp))
+                        }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+            }
+            // ---- 底部：清自动 / 清全部 ----
+            val autos = list.filter { it.auto }
+            if (autos.isNotEmpty()) {
+                Text("清空全部自动样本（${autos.size} 条）", fontSize = 13.sp, color = RED,
+                    modifier = Modifier.fillMaxWidth().clickable {
+                        ask("清空全部自动样本？",
+                            "只删自动学的（数字 _a ＋ 地名 _auto），手动教的不动。共 ${autos.size} 条。",
+                            autos.map { it.rel })
+                    }.padding(vertical = 10.dp))
+            }
+            Text("清空全部本机样本（${list.size} 条）", fontSize = 13.sp, color = RED,
+                modifier = Modifier.fillMaxWidth().clickable {
+                    if (list.isNotEmpty()) {
+                        ask("清空全部本机样本？",
+                            "本机学的 ${list.size} 条全删；App 内置模板不会动。清完要重新校准来学。",
+                            list.map { it.rel })
+                    }
+                }.padding(vertical = 10.dp))
+            Spacer(Modifier.height(10.dp))
+        }
+        askTitle?.let { t ->
+            AlertDialog(
+                onDismissRequest = { askTitle = null },
+                title = { Text(t, fontSize = 16.sp, color = TXT) },
+                text = { Text(askDesc, fontSize = 13.sp, color = DIM) },
+                confirmButton = {
+                    TextButton(onClick = {
+                        askTitle = null
+                        del(askRels)
+                    }) { Text("删", fontSize = 14.sp, color = RED) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { askTitle = null }) {
+                        Text("算了", fontSize = 14.sp, color = DIM)
+                    }
+                }
+            )
+        }
+    }
+}
+
+/** 测试读数页：选一张状况页截图试读，列出五队结果；没读出的点它去校准 */
+@Composable
+fun TestReadScreen(
+    onBack: () -> Unit,
+    onCalibrate: (Int, Bitmap, Long) -> Unit,
+    onCalibrateTsh: (Int, Bitmap, Long) -> Unit = { _, _, _ -> },
+) {
+    val ctx = LocalContext.current
+    val panel = remember { Panels.of(ctx) }
+    // 1.0.12o：右栏（天守阁日课）也一起试读
+    val tshReader = remember { TenshuReader(ctx) }
     var bmp by remember { mutableStateOf<Bitmap?>(null) }
     var rows by remember { mutableStateOf<List<PanelReader.Row>?>(null) }
+    var tCells by remember { mutableStateOf<List<TenshuReader.Cell>?>(null) }
     var at by remember { mutableStateOf(0L) }
     var tried by remember { mutableStateOf(false) }
 
@@ -1323,6 +1897,7 @@ fun TestReadScreen(onBack: () -> Unit, onCalibrate: (Int, Bitmap, Long) -> Unit)
         bmp = b
         at = whenAt
         rows = runCatching { panel.read(b) }.getOrNull()
+        tCells = runCatching { tshReader.read(b) }.getOrNull()
         tried = true
     }
 
@@ -1389,6 +1964,29 @@ fun TestReadScreen(onBack: () -> Unit, onCalibrate: (Int, Bitmap, Long) -> Unit)
                                 Text(rowStatusText(r), fontSize = 13.sp, color = TXT,
                                     modifier = Modifier.weight(1f))
                                 TextButton(onClick = { bmp?.let { onCalibrate(r.no, it, at) } }) {
+                                    Text("校准", fontSize = 13.sp, color = BLUE)
+                                }
+                            }
+                        }
+                    }
+                    // 1.0.12o：右栏（内番 / 锻刀 / 修复）也一起试读
+                    Spacer(Modifier.height(6.dp))
+                    Text("右栏 · 内番 / 锻刀 / 修复（天守阁）", fontSize = 12.sp, color = DIM)
+                    Spacer(Modifier.height(4.dp))
+                    if (tCells == null) {
+                        Text("右栏没认出来（锚点没对上 / 不是「状况」页）",
+                            fontSize = 12.sp, color = RED)
+                    } else {
+                        tCells!!.forEach { c ->
+                            Row(
+                                Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(Tenshu.SLOT_NAMES[c.slot], fontSize = 12.sp, color = DIM,
+                                    modifier = Modifier.width(76.dp))
+                                Text(tshCellText(c), fontSize = 13.sp, color = TXT,
+                                    modifier = Modifier.weight(1f))
+                                TextButton(onClick = { bmp?.let { onCalibrateTsh(c.slot, it, at) } }) {
                                     Text("校准", fontSize = 13.sp, color = BLUE)
                                 }
                             }

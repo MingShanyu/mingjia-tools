@@ -254,6 +254,7 @@ fun SettingsScreen(
             Text(
                 "游戏里点开「状况」，再点它，它读左边那五条队 —— 哪几队在远征、各剩多久，" +
                     "读到一个就写进主页的到点时刻，不用你自己填。" +
+                    "开了「${prefs.tenshuName}」页顶的「开始监管」，读的时候右栏的内番、锻刀、修复也一起读。" +
                     "下面这颗按钮只是把「读取状况」放到屏幕上，它自己不会读。" +
                     "读不读、什么时候读，你在游戏里自己点。",
                 fontSize = 11.sp, color = FAINT, lineHeight = 17.sp
@@ -273,17 +274,7 @@ fun SettingsScreen(
                         if (running) RED.copy(alpha = 0.55f) else BLUE.copy(alpha = 0.45f),
                         RoundedCornerShape(22.dp)
                     )
-                    .clickable {
-                        if (running) {
-                            CaptureService.stop(ctx)
-                        } else if (FloatingService.canOverlay(ctx)) {
-                            // 有权限 → 直接把那颗按钮放出来，他自己去游戏里点
-                            FloatingService.show(ctx)
-                        } else {
-                            // 没权限 → 带他自己去开，开完回来再点一次就行
-                            FloatingService.requestOverlay(ctx)
-                        }
-                    },
+                    .clickable { readStatusEntryClick(ctx) },
                 contentAlignment = Alignment.Center
             ) {
                 Text(
@@ -446,7 +437,7 @@ private fun SectionTitle(t: String) {
  * 他从系统设置回来之后这条要自己消失，否则等于在骗他「还没开」。
  */
 @Composable
-private fun ExactAlarmNotice() {
+internal fun ExactAlarmNotice() {
     val ctx = LocalContext.current
     var ok by remember { mutableStateOf(!Alarms.needsExactSetting(ctx)) }
 
@@ -494,7 +485,7 @@ private fun ExactAlarmNotice() {
 }
 
 @Composable
-private fun ModeCard(title: String, desc: String, on: Boolean, onClick: () -> Unit) {
+internal fun ModeCard(title: String, desc: String, on: Boolean, onClick: () -> Unit) {
     Column(
         Modifier
             .fillMaxWidth()
@@ -519,7 +510,7 @@ private fun ModeCard(title: String, desc: String, on: Boolean, onClick: () -> Un
 }
 
 @Composable
-private fun Chip(text: String, on: Boolean, compact: Boolean, onClick: () -> Unit) {
+internal fun Chip(text: String, on: Boolean, compact: Boolean, onClick: () -> Unit) {
     Box(
         Modifier
             .height(36.dp)

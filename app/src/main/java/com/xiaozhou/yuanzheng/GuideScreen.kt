@@ -66,6 +66,8 @@ import androidx.compose.ui.window.Dialog
 data class GuideDoc(val no: String, val file: String, val title: String, val hidden: Boolean = false)
 
 val GuideDocs = listOf(
+    // 1.0.13：文件编号 00 → 赞助信排目录第一篇、公开显示（不再藏在《更新发布地》的卡片里）
+    GuideDoc("00", "00_特殊的赞助请求：让本丸动起来_2026.12.28.md", "特殊的赞助请求：让本丸动起来"),
     GuideDoc("01", "1_我们的初衷.md", "我们的初衷"),
     GuideDoc("02", "2_需要的权限.md", "需要的权限"),
     GuideDoc("03", "3_鸣家工具屋使用教程.md", "使用教程"),
@@ -75,8 +77,11 @@ val GuideDocs = listOf(
     GuideDoc("07", "7_如何自学习识别.md", "如何自学习识别"),
     GuideDoc("08", "8_如何自校准字库_少数读不全时.md", "如何自校准字库"),
     GuideDoc("09", "9_更新发布地.md", "更新发布地"),
-    // 不进目录：只从《更新发布地》里的 [[卡片:…]] 点进去
-    GuideDoc("", "写给愿意赞助者的一封信.md", "写给愿意赞助者的一封信", hidden = true),
+    GuideDoc("10", "10_MUMU模拟器上注意点？.md", "MuMu 模拟器注意点"),
+    GuideDoc("11", "11_关于驻地与副官.md", "关于驻地与副官"),
+    // 12-28：赞助信里的 [[快速寻找我]]、[[快速赞助通道]] —— 藏在 16_赞助内容页，不进目录，从正文链接／副官页「赞助我们」进
+    GuideDoc("--", "快速寻找我.md", "快速寻找我", hidden = true),
+    GuideDoc("--", "快速赞助通道.md", "快速赞助通道", hidden = true),
 )
 
 private fun guideRead(ctx: Context, file: String): String =
@@ -513,11 +518,17 @@ private fun GuideInline(
     )
 }
 
-/** 按文件名／文件名后缀／标题找篇目；找不到 -1 */
-private fun guideDocIndex(name: String): Int = GuideDocs.indexOfFirst {
-    it.file.removeSuffix(".md") == name ||
-        it.file.removeSuffix(".md").endsWith("_$name") ||
-        it.title == name
+/** 按文件名／文件名后缀／标题找篇目；找不到 -1（1.0.12l：兼容 Obsidian 全路径双链，取最后一段当文件名再找） */
+private fun guideDocIndex(name: String): Int {
+    val tail = name.trim().substringAfterLast('/')
+    return GuideDocs.indexOfFirst {
+        it.file.removeSuffix(".md") == name ||
+            it.file.removeSuffix(".md") == tail ||
+            it.file.removeSuffix(".md").endsWith("_$name") ||
+            it.file.removeSuffix(".md").endsWith("_$tail") ||
+            it.title == name ||
+            it.title == tail
+    }
 }
 
 /** **粗体** + [[链接]]（写成《标题》，点了跳那一篇） */

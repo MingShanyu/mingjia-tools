@@ -20,8 +20,8 @@ android {
         applicationId = "com.xiaozhou.yuanzheng"
         minSdk = 26
         targetSdk = 34
-        versionCode = 59
-        versionName = "1.0.12e"
+        versionCode = 86
+        versionName = "1.0.14"
     }
 
     signingConfigs {
@@ -77,5 +77,4 @@ dependencies {
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.ui:ui-tooling-preview")
-    debugImplementation("androidx.compose.ui:ui-tooling")
 }

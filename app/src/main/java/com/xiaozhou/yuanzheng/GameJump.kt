@@ -19,8 +19,9 @@ object GameJump {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
 
-    fun open(ctx: Context) {
-        val i = intent(ctx) ?: return
-        runCatching { ctx.startActivity(i) }
+    /** 1.0.12p：返回有没有真跳出去（没装游戏 / 起不来 → false，悬浮窗好给一句提示） */
+    fun open(ctx: Context): Boolean {
+        val i = intent(ctx) ?: return false
+        return runCatching { ctx.startActivity(i); true }.getOrDefault(false)
     }
 }

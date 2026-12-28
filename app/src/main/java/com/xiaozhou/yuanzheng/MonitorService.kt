@@ -24,6 +24,7 @@ class MonitorService : Service() {
      */
     private var lastText: String? = null
     private var lastAlert = false
+    private var lastTitle: String? = null
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -38,11 +39,14 @@ class MonitorService : Service() {
         super.onCreate()
         prefs = Prefs(this)
         Notifier.ensure(this)
+        // 1.0.12o：服务可能被系统重启（新进程）—— 天守阁读数从盘上读回来
+        Tenshu.load(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         lastText = null
         lastAlert = false
+        lastTitle = null
         startForeground(Notifier.ID_ONGOING, Notifier.buildOngoing(this, "正在读表…"))
         handler.removeCallbacks(ticker)
         handler.post(ticker)
@@ -52,40 +56,72 @@ class MonitorService : Service() {
     private fun tick() {
         val now = System.currentTimeMillis()
         val lead = prefs.leadMinutes
+        val yzOn = prefs.monitoring
+        val tshOn = prefs.tenshuMonitoring
+        val tshLead = prefs.tenshuLead
 
-        // 只留当前这批远征的标记。不带 dueAt 的旧 key 全清掉 —— 否则跑久了
+        // 只留当前这批远征/天守阁的标记。不带 dueAt 的旧 key 全清掉 —— 否则跑久了
         // fired 会一直堆，且清不干净旧编号的残留（这正是上面那个 bug 的来源）。
-        val alive = Teams.list.filter { it.arranged }
-            .flatMap { listOf("due-${it.no}-${it.dueAt}", "soon-${it.no}-${it.dueAt}") }
-            .toSet()
+        val alive = HashSet<String>()
+        if (yzOn) Teams.list.filter { it.arranged }.forEach {
+            alive.add("due-${it.no}-${it.dueAt}")
+            alive.add("soon-${it.no}-${it.dueAt}")
+        }
+        if (tshOn) for (i in Tenshu.VALID_SLOTS) {
+            if (Tenshu.statusOf(i) == Tenshu.ST_RUN && Tenshu.dueAt[i] > 0) {
+                alive.add("tsh-due-$i-${Tenshu.dueAt[i]}")
+                alive.add("tsh-soon-$i-${Tenshu.dueAt[i]}")
+            }
+        }
         fired.retainAll(alive)
 
         // 到点 30 分钟内算「待收」，优先让常驻条显示它 —— 常驻条不会被折叠
-        val pending = Teams.list
+        val pending = if (yzOn) Teams.list
             .filter { it.arranged && it.dueAt <= now && now - it.dueAt < 30 * 60_000L }
-            .minByOrNull { it.dueAt }
+            .minByOrNull { it.dueAt } else null
 
-        // 常驻那条：有待收的显示待收，否则显示最近一队
-        val next = Teams.list.filter { it.arranged && it.dueAt > now }.minByOrNull { it.dueAt }
+        // 常驻那条：有待收的显示待收，否则显示最近一队；只开天守阁监管时显示天守阁
+        val next = if (yzOn) Teams.list.filter { it.arranged && it.dueAt > now }.minByOrNull { it.dueAt } else null
         val text: String
         val alert: Boolean
+        val title: String
         if (pending != null) {
             text = "${teamName(pending.no)} · ${pending.place}"
             alert = true
-        } else if (next == null) {
-            text = "没有在途的远征"
-            alert = false
-        } else {
+            title = "远征到点 · 去收"
+        } else if (next != null) {
             text = "${teamName(next.no)} · ${next.place} · ${etaOf(next.dueAt)} 收"
             alert = false
+            title = "远征监控中"
+        } else if (yzOn && tshOn) {
+            text = "没有在途的远征 · ${prefs.tenshuName}监管中"
+            alert = false
+            title = "远征监控中"
+        } else if (yzOn) {
+            text = "没有在途的远征"
+            alert = false
+            title = "远征监控中"
+        } else if (tshOn) {
+            val nt = Tenshu.nextRun(now)
+            text = if (nt != null) {
+                val rem = ((nt.second - now) / 1000L).toInt().coerceAtLeast(0)
+                "${prefs.tenshuName}监管中 · ${Tenshu.SLOT_NAMES[nt.first]} ${fmtClock(rem)} 收"
+            } else "${prefs.tenshuName}监管中"
+            alert = false
+            title = "${prefs.tenshuName}监管中"
+        } else {
+            text = "没有在途的远征"
+            alert = false
+            title = "远征监控中"
         }
-        if (text != lastText || alert != lastAlert) {
-            startForeground(Notifier.ID_ONGOING, Notifier.buildOngoing(this, text, alert))
+        if (text != lastText || alert != lastAlert || title != lastTitle) {
+            startForeground(Notifier.ID_ONGOING, Notifier.buildOngoing(this, text, alert, title))
             lastText = text
             lastAlert = alert
+            lastTitle = title
         }
 
-        Teams.list.filter { it.arranged }.forEach { t ->
+        if (yzOn) Teams.list.filter { it.arranged }.forEach { t ->
             val remain = t.dueAt - now
             // ⚠️ 2026-12-13 23:10 修的根因：原来 key 只带队伍编号（"due-1" / "soon-1"）。
             //    同一队第二次派远征时，fired 里那条记录还在 → add() 返回 false →
@@ -114,6 +150,26 @@ class MonitorService : Service() {
                         android.util.Log.e("YZ", "notifySoon FAIL t${t.no}", e)
                     }
                 }
+            }
+        }
+
+        // 1.0.12o：天守阁到点 / 提前提醒（三个开关＋提前多久真正生效）
+        if (tshOn) for (i in Tenshu.VALID_SLOTS) {
+            if (!Tenshu.isNotifyOn(prefs, i)) continue
+            if (Tenshu.statusOf(i) != Tenshu.ST_RUN) continue
+            val due = Tenshu.dueAt[i]
+            if (due <= 0L) continue
+            val remain = due - now
+            val lateBy = now - due
+            if (remain <= 0 && lateBy <= 20 * 60_000L && fired.add("tsh-due-$i-$due")) {
+                val mode = prefs.mode
+                val tone = prefs.tenshuTone
+                val cu = prefs.tenshuCustomUri
+                Tenshu.markDone(i)
+                Notifier.notifyTshDue(this, i, mode, tone, cu)
+            }
+            if (tshLead > 0 && remain in 1..(tshLead * 60_000L) && fired.add("tsh-soon-$i-$due")) {
+                Notifier.notifyTshSoon(this, i, tshLead, prefs.mode, prefs.tenshuTone, prefs.tenshuCustomUri)
             }
         }
     }

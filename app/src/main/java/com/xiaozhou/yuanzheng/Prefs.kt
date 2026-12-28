@@ -79,6 +79,59 @@ class Prefs(ctx: Context) {
         get() = sp.getBoolean("monitoring", false)
         set(v) = sp.edit().putBoolean("monitoring", v).apply()
 
+    // ── 1.0.12h：天守阁（日课监管）──
+    // 名字可以改；副官里的设置入口、页面标题都跟着这个名字走。默认「天守阁」。
+    var tenshuName: String
+        get() = sp.getString("tenshu_name", "")?.trim()?.ifBlank { "天守阁" } ?: "天守阁"
+        set(v) = sp.edit().putString("tenshu_name", v.trim().ifBlank { "天守阁" }).apply()
+
+    /** 内番到点提醒（关 = 页面照样显示倒计时，只是不响不弹） */
+    var tenshuNotifyNaiban: Boolean
+        get() = sp.getBoolean("tenshu_notify_naiban", true)
+        set(v) = sp.edit().putBoolean("tenshu_notify_naiban", v).apply()
+
+    /** 锻刀到点提醒 */
+    var tenshuNotifyTanji: Boolean
+        get() = sp.getBoolean("tenshu_notify_tanji", true)
+        set(v) = sp.edit().putBoolean("tenshu_notify_tanji", v).apply()
+
+    /** 修复到点提醒 */
+    var tenshuNotifyShuufu: Boolean
+        get() = sp.getBoolean("tenshu_notify_shuufu", true)
+        set(v) = sp.edit().putBoolean("tenshu_notify_shuufu", v).apply()
+
+    /** 天守阁自己的提前提醒分钟数（0 = 不提前，到点才响） */
+    var tenshuLead: Int
+        get() = sp.getInt("tenshu_lead", 0)
+        set(v) = sp.edit().putInt("tenshu_lead", v.coerceAtLeast(0)).apply()
+
+    // ── 1.0.12o：天守阁自己的提示音（只有音色＋自定义铃声是天守阁独立的一份；
+    //    提醒方式、响铃/震动、提前多久跟远征共用）──
+    var tenshuTone: String
+        get() = sp.getString("tenshu_tone", "beep") ?: "beep"
+        set(v) = sp.edit().putString("tenshu_tone", v).apply()
+
+    /** 天守阁自定义铃声的地址（音乐库里那一条；不动远征那份） */
+    var tenshuCustomUri: String
+        get() = sp.getString("tenshu_custom_uri", "") ?: ""
+        set(v) = sp.edit().putString("tenshu_custom_uri", v).apply()
+
+    var tenshuCustomName: String
+        get() = sp.getString("tenshu_custom_name", "") ?: ""
+        set(v) = sp.edit().putString("tenshu_custom_name", v).apply()
+
+    // ── 1.0.12i：副官改名 ＋ 天守阁自己的「开始监管」开关 ──
+
+    /** 副官页的名字（副官也能改名；默认「副官」，最多 8 字，留空回落「副官」） */
+    var adjutantName: String
+        get() = sp.getString("adjutant_name", "")?.trim()?.ifBlank { "副官" } ?: "副官"
+        set(v) = sp.edit().putString("adjutant_name", v.trim().ifBlank { "副官" }).apply()
+
+    /** 天守阁的「开始监管」开关（跟远征的「开始监控」各管各的；默认关） */
+    var tenshuMonitoring: Boolean
+        get() = sp.getBoolean("tenshu_monitoring", false)
+        set(v) = sp.edit().putBoolean("tenshu_monitoring", v).apply()
+
     companion object {
         val LEAD_OPTIONS = listOf(0, 3, 5, 10, 15, 30)
 

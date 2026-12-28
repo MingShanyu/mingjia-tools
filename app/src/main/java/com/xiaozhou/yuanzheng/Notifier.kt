@@ -51,10 +51,13 @@ object Notifier {
      * 自定义铃声：指向音乐库里那条。文件被删了（或那条 URI 已经失效）就退回
      * 内置的三连嘀嘀嘀，别让「选了自定义」变成一个「设置看着有、实际哑掉」的状态。
      */
-    fun soundUri(ctx: Context, toneKey: String): Uri? {
+    fun soundUri(ctx: Context, toneKey: String): Uri? =
+        soundUriFor(ctx, toneKey, Prefs(ctx).customUri)
+
+    /** 1.0.12o：按指定「自定义铃声地址」取音源 —— 天守阁自己的铃声用（不读远征那份） */
+    fun soundUriFor(ctx: Context, toneKey: String, customUri: String): Uri? {
         if (toneKey == "custom") {
-            val u = Prefs(ctx).customUri
-            if (u.isNotBlank()) return Uri.parse(u)
+            if (customUri.isNotBlank()) return Uri.parse(customUri)
             return Uri.parse("android.resource://${ctx.packageName}/${Prefs.TONES[0].res}")
         }
         return Uri.parse("android.resource://${ctx.packageName}/${Prefs.toneByKey(toneKey).res}")
@@ -190,24 +193,69 @@ object Notifier {
      * 这条永远置顶、不会被 MIUI 折叠，所以到点的信息要搭在它身上，
      * 光靠单独的到点通知会被折叠到看不见。
      */
-    fun buildOngoing(ctx: Context, text: String, alert: Boolean = false): Notification {
+    fun buildOngoing(ctx: Context, text: String, alert: Boolean = false, title: String? = null): Notification {
         val b = NotificationCompat.Builder(ctx, CH_ONGOING)
             .setSmallIcon(R.drawable.ic_notify)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
         if (alert) {
-            b.setContentTitle("远征到点 · 去收")
+            b.setContentTitle(title ?: "远征到点 · 去收")
                 .setContentText(text)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setContentIntent(openGame(ctx, 400))
         } else {
-            b.setContentTitle("远征监控中")
+            b.setContentTitle(title ?: "远征监控中")
                 .setContentText(text)
                 .setPriority(NotificationCompat.PRIORITY_LOW)
                 .setContentIntent(openApp(ctx, 100))
         }
         return b.build()
+    }
+
+    // ── 1.0.12o：天守阁到点提醒 ─────────────────────────────
+    // 通知 ID 跟远征分开：到点 500+槽号、提前 600+槽号（远征是 200+队号 / 300+队号）。
+
+    /** 天守阁到点标题；slot 见 Tenshu.SLOT_NAMES */
+    private fun tshDueTitle(slot: Int): String = when (slot) {
+        0 -> "内番好了 · 去收"
+        in 1..4 -> "${Tenshu.SLOT_NAMES[slot]} · 锻刀好了"
+        else -> "${Tenshu.SLOT_NAMES[slot]} · 修好了"
+    }
+
+    fun notifyTshDue(ctx: Context, slot: Int, mode: Int, tone: String, customUri: String) {
+        val id = 500 + slot
+        val stop = stopRing(ctx, id)
+        val b = NotificationCompat.Builder(ctx, channelOf(ctx, mode, tone))
+            .setSmallIcon(R.drawable.ic_notify)
+            .setContentTitle(tshDueTitle(slot))
+            .setContentText("${Tenshu.SLOT_NAMES[slot]} · 现在可收")
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setAutoCancel(true)
+            .setContentIntent(openGame(ctx, id))
+            .addAction(R.drawable.ic_notify, "停止铃声", stop)
+            .setDeleteIntent(stop)
+        if (mode and 2 != 0) buzz(ctx)
+        if (mode and 1 != 0) Sounder.play(ctx, tone, reps = 3, customUri = customUri)
+        YzLog.d("YZ", "tsh due slot=$slot mode=$mode tone=$tone")
+        ctx.getSystemService(NotificationManager::class.java).notify(id, b.build())
+    }
+
+    fun notifyTshSoon(ctx: Context, slot: Int, mins: Int, mode: Int, tone: String, customUri: String) {
+        val id = 600 + slot
+        val b = NotificationCompat.Builder(ctx, channelOf(ctx, mode, tone))
+            .setSmallIcon(R.drawable.ic_notify)
+            .setContentTitle("${Tenshu.SLOT_NAMES[slot]} 还有 $mins 分钟")
+            .setContentText("手头的事收个尾")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setAutoCancel(true)
+            .setContentIntent(openApp(ctx, id))
+        if (mode and 2 != 0) buzz(ctx)
+        if (mode and 1 != 0) Sounder.play(ctx, tone, reps = 1, customUri = customUri)
+        YzLog.d("YZ", "tsh soon slot=$slot mins=$mins mode=$mode tone=$tone")
+        ctx.getSystemService(NotificationManager::class.java).notify(id, b.build())
     }
 
     fun notifyDue(ctx: Context, t: Team, mode: Int, tone: String) {

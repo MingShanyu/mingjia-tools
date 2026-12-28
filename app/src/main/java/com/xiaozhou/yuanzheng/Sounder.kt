@@ -48,10 +48,11 @@ object Sounder {
      *             隔着一层模拟器、戴着耳机、游戏还有 BGM，一下就过去了。
      *             提前 N 分钟的提醒只播 1 遍，不要吵。
      */
-    fun play(ctx: Context, toneKey: String, reps: Int = 3) {
+    fun play(ctx: Context, toneKey: String, reps: Int = 3, customUri: String? = null) {
         stop(ctx)
         appCtx = ctx.applicationContext
-        val uri = Notifier.soundUri(ctx, toneKey)
+        val uri = if (customUri != null) Notifier.soundUriFor(ctx, toneKey, customUri)
+        else Notifier.soundUri(ctx, toneKey)
         if (uri == null) {
             YzLog.w("YZ", "自己播：音源为空 tone=$toneKey")
             return

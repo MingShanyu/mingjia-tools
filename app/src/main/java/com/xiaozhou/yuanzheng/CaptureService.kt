@@ -17,6 +17,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.Looper
 import android.util.DisplayMetrics
 import android.view.WindowManager
 
@@ -50,6 +51,12 @@ object RecogState {
     @Volatile var allDone = false
     /** 1.0.8e：「五队都有结论」且本轮真的写盘成功过 —— 亮「已读全」必须等它，灯亮＝数据已经在库里 */
     @Volatile var committed = false
+
+    /** 1.0.12v：本轮是「读全」后由服务自己收工（不是玩家点停）—— 浮窗据此挂「已读全」再缩回 */
+    @Volatile var autoDone = false
+
+    /** 1.0.12k：天守阁右栏最近一帧读数（「内番 22:46:10 | 锻一 00:11:43 | …」；锚点不对写「锚点没对上」） */
+    @Volatile var tenshuLine = ""
 }
 
 /**
@@ -67,6 +74,8 @@ class CaptureService : Service() {
     private var handler: Handler? = null
     private var recognizer: Recognizer? = null
     private var panel: PanelReader? = null
+    /** 1.0.12k：天守阁右栏读图（跟远征左栏分开，各自独立） */
+    private var tenshu: TenshuReader? = null
 
     // 待指定样本的「内容指纹」。面板每帧都会读，认不出的行每帧都带着同一张图，
     // 不比对就每帧往闪存写 15KB —— 加这一层，内容没变就一个字节都不写。
@@ -87,6 +96,36 @@ class CaptureService : Service() {
      *  否则它会把「转过屏了」那句话又盖回成「状况面板」。 */
     @Volatile private var closed = false
 
+    /** 1.0.12s：这一帧已经读全、正在收工 —— onFrame 立刻不再接帧，
+     *  不等 ticker 那 500ms（半秒里下一帧起来，读歪就把 panelLine 盖成「1队 读不全」） */
+    @Volatile private var finishing = false
+
+    /** 1.0.14d：当前投影的回调引用 —— 重入停旧投影时必须先 unregisterCallback，
+     *  否则 old.stop() 会回调旧 onStop → stopSelf()，把新起的这一次服务一起带走。 */
+    private var projCallback: MediaProjection.Callback? = null
+
+    /** 1.0.14e：兜底停。浮窗那边的 30 秒总超时照旧先喊；这一道多等 5 秒（35 秒），
+     *  只在浮窗自己没了的时候才轮得到它收工 —— 别让录屏服务一个人跑到天荒地老。
+     *  挂主线程 Handler：不跟读画面那条线程抢，帧卡住时它照样能跑。 */
+    private val watchdog = Handler(Looper.getMainLooper())
+    private val watchStop = Runnable {
+        if (!RecogState.running) return@Runnable
+        closed = true
+        RecogState.running = false
+        Tenshu.reading = false
+        RecogState.autoDone = false
+        RecogState.line = "读取超时 · 已停止"
+        RecogState.detail = "超过半分钟还没读全，已经停了。可再点一次「读取状况」"
+        YzLog.d("YZ", "watchdog: 35 秒未读完，服务自停")
+        stopSelf()
+    }
+
+    /** 1.0.12t：本轮读到过结论的队（同轮多帧互补用）。
+     *  原来 doneCount 拿 Teams.concluded（盘上旧结论）凑满 → 这帧读不出也被当读全、立即收工不重读
+     *  （12-24 14:07 2160×1080 夜色实测：1/4 队没读出，doneCount 仍 = 5、只抓 1 帧就停）。
+     *  改成只看「本轮读到过」：onStartCommand 清零，每帧 nowDone 置位。 */
+    private val roundSeen = BooleanArray(6)
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -97,7 +136,17 @@ class CaptureService : Service() {
             return START_NOT_STICKY
         }
 
+        // 1.0.14d：上一次还没收工又来了一次 start（反复点读取 / 授权重入）→
+        //   先把旧投影彻底停掉。不这样的话旧录屏会话会一直活着，系统那条投屏提示也一直撤不掉。
+        stopOldProjection()
+
         createChannel()
+        // 1.0.12r：进程重启后把天守阁开关/读数从盘上补回来 —— 原来只在主界面同步一次，
+        // 进程被拉起（崩溃 / 被杀 / 被划掉）而没开过主界面时，内存里 monitoring 是 false，
+        // 天守阁会静默不读、连一行日志都不打。
+        Tenshu.monitoring = Prefs(this).tenshuMonitoring
+        Tenshu.load(this)
+        Tenshu.beginRound()
         // Android 14 要求先 startForeground，再 getMediaProjection
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(
@@ -126,25 +175,36 @@ class CaptureService : Service() {
         handler = Handler(thread!!.looper)
         recognizer = Recognizer(this)
         panel = Panels.of(this)
+        tenshu = TenshuReader(this)
         // 新一轮读取：让第一张「真读到」的帧能立刻覆盖上一轮留下的旧证据图
         RecogState.shotAt = 0L
         RecogState.doneCount = 0
         RecogState.allDone = false
         RecogState.committed = false
+        RecogState.autoDone = false
+        closed = false
+        displayBuilt = false
+        finishing = false
+        roundSeen.fill(false)
+        // 1.0.14h：新一轮开始，上一轮没确认完的 pending 一律作废（时间基准对不上）
+        Teams.beginRound()
 
         // ⚠️ 2026-12-13 晚：Android 15（API 35，MuMu 上实测）要求
         //    **先 registerCallback 再 createVirtualDisplay**，顺序反了会直接抛
         //    IllegalStateException: Must register a callback before starting capture。
         //    平板（鸿蒙 / API 33 以下）不校验这条，所以在平板上一直没暴露。
-        projection?.registerCallback(object : MediaProjection.Callback() {
+        val cb = object : MediaProjection.Callback() {
             override fun onStop() {
                 RecogState.running = false
+                Tenshu.reading = false
                 // 我们自己收工时也会走到这儿（onDestroy 里 stop 投影）——
                 // 别把「转过屏了，再点一次」盖成「授权已断开」
                 if (!closed) RecogState.line = "授权已断开（系统收回了录屏）"
                 stopSelf()
             }
-        }, handler)
+        }
+        projCallback = cb
+        projection?.registerCallback(cb, handler)
 
         buildDisplay()
         // 第一次就没建起来：话已经写在 RecogState 里了，别再往下把它盖成「等待画面…」
@@ -164,8 +224,12 @@ class CaptureService : Service() {
         }, handler)
 
         RecogState.running = true
+        Tenshu.reading = Tenshu.monitoring
         RecogState.line = "等待画面…"
         RecogState.detail = "屏幕 ${screenW}×${screenH}"
+        // 1.0.14e：兜底计时 —— 重入时重排（旧的先撤），只留一个
+        watchdog.removeCallbacks(watchStop)
+        watchdog.postDelayed(watchStop, WATCHDOG_MS)
         return START_NOT_STICKY
     }
 
@@ -235,17 +299,40 @@ class CaptureService : Service() {
         YzLog.d("YZ", "display built ${screenW}x${screenH}")
     }
 
+    /** 1.0.14d：重入时先停旧投影。
+     *  顺序：先 unregisterCallback（否则 old.stop() 会回调旧 onStop → stopSelf()，把新的一次也带走）→
+     *        放掉旧 reader / VirtualDisplay → old.stop() → 旧 HandlerThread 收掉 → 字段归零。 */
+    private fun stopOldProjection() {
+        val old = projection ?: return
+        val cb = projCallback
+        projCallback = null
+        runCatching { if (cb != null) old.unregisterCallback(cb) }
+        runCatching { reader?.setOnImageAvailableListener(null, null) }
+        runCatching { vd?.release() }
+        runCatching { reader?.close() }
+        runCatching { old.stop() }
+        runCatching { thread?.quitSafely() }
+        reader = null
+        vd = null
+        projection = null
+        thread = null
+        handler = null
+        displayBuilt = false
+        YzLog.d("YZ", "重入：旧投影已停")
+    }
+
     /** 主动收工：把话说清楚再停，别让他对着一个冻住的画面猜。 */
     private fun stopWith(line: String, detail: String) {
         closed = true
         RecogState.running = false
+        Tenshu.reading = false
         RecogState.line = line
         RecogState.detail = detail
         stopSelf()
     }
 
     private fun onFrame(r: ImageReader) {
-        if (closed) return
+        if (closed || finishing) return
         val image = r.acquireLatestImage() ?: return
         try {
             val now = System.currentTimeMillis()
@@ -325,20 +412,28 @@ class CaptureService : Service() {
                     }
                     RecogState.panelAt = now
                     // 1.0.8b：读全 = 五队每队都有结论（待机，或 时间＋地名都认出来）
-                    // 1.0.12a 多帧互补（小昼定）：这一帧有结论的队，或之前读出过、库里已经有结论的队，都算。
-                    // 第一轮读到 4/5、第二轮把剩下那队读出来（同时有别的队这帧没读出）—— 靠上一轮的记录补上 → 5/5。
+                    // 1.0.12a 多帧互补（小昼定）：这一帧有结论的队，或之前读出过（本轮）的队，都算。
+                    // 第一轮读到 4/5、第二轮把剩下那队读出来（同时有别的队这帧没读出）—— 靠上一帧的记录补上 → 5/5。
+                    // 1.0.12t：只认「本轮读到过」（roundSeen），不再拿 Teams.concluded 的盘上旧结论凑满 ——
+                    //   否则这一帧读不出的队也被旧值算成有结论 → doneCount=5 → 立即收工、不重读
+                    //   （12-24 14:07 2160×1080 夜色实测：1 队整行读不出、4 队末位读不出，仍当读全、只抓 1 帧）。
                     RecogState.doneCount = (1..5).count { no ->
                         val r = rows.firstOrNull { it.no == no }
                         val nowDone = r != null && (
                             (r.running && r.clock != null && r.code != null) || (!r.running && r.idle)
                             )
-                        nowDone || Teams.concluded(no)
+                        if (nowDone) roundSeen[no] = true
+                        roundSeen[no]
                     }
                     if (RecogState.doneCount >= 5) RecogState.allDone = true
                     // 1.0.8e：写盘成功的那一帧，五队也都有结论了 → 才允许亮「已读全」
                     // 1.0.8g：盘上本来就是对的（没写盘，也没有等第二帧的 pending）也算确认 ——
                     //        重新点「读取状况」时数据已在盘上，wrote 永远 false，灯会卡在「读取中…」
-                    if (RecogState.doneCount >= 5 && (wrote || !Teams.hasPending)) RecogState.committed = true
+                    if (RecogState.doneCount >= 5 && !Teams.hasPending) RecogState.committed = true
+                    // 1.0.14h（12-27 清空 → 重读实测）：上面那行去掉 `wrote ||` —— 一帧里
+                    //   2 队 00:00:00 当场写盘（wrote=true）就收工，4、5 队挂在 pendingDue 的
+                    //   两帧确认根本没机会跑，盘里一直是 -2。现在：五队有结论 且 没有待确认
+                    //   的队，才亮「已读全」；有 pending 就继续读下一帧把它们确认掉。
                     RecogState.panelWrote = wrote
                     RecogState.line = "状况面板"
                     RecogState.detail = RecogState.panelLine
@@ -364,6 +459,38 @@ class CaptureService : Service() {
                                 "${it.clock ?: if (it.running) "?" else "-"}"
                         } + " wrote=$wrote"
                     )
+                    // 1.0.12k：同一帧、同一块 cropped 顺手读右栏（天守阁）。开了「开始监管」才读；
+                    //   左栏认到了（rows != null）才走这里，右栏认不出来只记日志、不写任何数。
+                    if (Tenshu.monitoring) {
+                        val tr = tenshu?.read(cropped)
+                        if (tr != null) {
+                            Tenshu.applyFrame(tr, now)
+                            val tl = tr.joinToString(" | ") { c ->
+                                val nm = when (c.slot) {
+                                    Tenshu.NAIBAN -> "内番"
+                                    1 -> "锻一"
+                                    2 -> "锻二"
+                                    3 -> "锻三"
+                                    Tenshu.SHUUFU_FIRST -> "修一"
+                                    Tenshu.SHUUFU_FIRST + 1 -> "修二"
+                                    else -> "?${c.slot}"
+                                }
+                                val v = when (c.state) {
+                                    Tenshu.ST_RUN -> c.text
+                                    Tenshu.ST_IDLE -> c.text
+                                    Tenshu.ST_DONE -> "完成"
+                                    Tenshu.ST_CHECK -> "要核对"
+                                    else -> "—"
+                                }
+                                "$nm $v"
+                            }
+                            RecogState.tenshuLine = tl
+                            YzLog.d("YZ", "TSH $tl")
+                        } else {
+                            RecogState.tenshuLine = "锚点没对上"
+                            YzLog.d("YZ", "TSH null")
+                        }
+                    }
                 } else {
                     val res = recognizer?.recognize(cropped)
                     if (res != null) {
@@ -424,6 +551,14 @@ class CaptureService : Service() {
                 cropped.recycle()
                 if (cropped !== bmp) bmp.recycle()
             }
+            // 1.0.12s：这一帧刚写完就读全了 → 当场收工，不再等 ticker 的 500ms（判据跟 ticker 的自动停一样）
+            if (RecogState.allDone && RecogState.committed &&
+                (!Tenshu.monitoring || Tenshu.roundAll())) {
+                // 1.0.12v：标一下「这轮是读全自己收工的」，浮窗据此挂「已读全」
+                RecogState.autoDone = true
+                finishing = true
+                stopSelf()
+            }
         } catch (t: Throwable) {
             android.util.Log.e("YZ", "frame fail", t)
         } finally {
@@ -477,18 +612,34 @@ class CaptureService : Service() {
 
     override fun onDestroy() {
         closed = true
+        // 1.0.14e：服务没了就把兜底计时撤掉，别让它对着下一轮误响
+        watchdog.removeCallbacks(watchStop)
         RecogState.running = false
-        runCatching { reader?.setOnImageAvailableListener(null, null) }
-        runCatching { vd?.release() }
-        runCatching { reader?.close() }
-        runCatching { projection?.stop() }
-        thread?.quitSafely()
+        Tenshu.reading = false
+        // 1.0.12r：reader / vd 必须回到 yz-cap 线程排队关 ——
+        // 主线程直接关会和 onFrame 里正在跑的 copyPixelsFromBuffer 撞车（12-24 09:58 的 SIGSEGV）。
+        val h = handler
+        val t = thread
+        val release = Runnable {
+            runCatching { reader?.setOnImageAvailableListener(null, null) }
+            runCatching { vd?.release() }
+            runCatching { reader?.close() }
+            runCatching { projection?.stop() }
+            t?.quitSafely()
+        }
+        if (h != null && t != null && t.isAlive) {
+            if (!h.post(release)) release.run()
+        } else {
+            release.run()
+        }
         super.onDestroy()
     }
 
     companion object {
         private const val ID = 8801
         private const val CH = "yz_capture"
+        /** 1.0.14e：兜底停（比浮窗的 30 秒总超时晚 5 秒，浮窗活着时轮不到它） */
+        private const val WATCHDOG_MS = 35000L
 
         fun start(ctx: Context, code: Int, data: Intent) {
             val i = Intent(ctx, CaptureService::class.java)

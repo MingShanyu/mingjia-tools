@@ -83,6 +83,10 @@ class PanelReader(private val ctx: Context) {
         // 一个字符认下来的底线：最高分够高，且和第二名拉开
         const val CHAR_MIN = 0.82
         const val CHAR_MARGIN = 0.10
+        // 1.0.12r：余量特别大时放宽半分（2160×1080 夜色 E3 末位「1」分 0.759、第二名 0.429，余量 0.33）
+        // 1.0.12t：0.76 太贴边（实测 0.759 差 0.001 仍被卡）→ 放 0.74（余量门槛 0.25 不动）
+        const val CHAR_MIN_LOOSE = 0.74
+        const val CHAR_MARGIN_WIDE = 0.25
 
         // 1.0.12a：时间条多阈值 —— 主阈值没读全时，把分界线上下挪几档各读一遍（跟名字 NAME_THRS 同思路）
         val TIME_TH_ADDS = intArrayOf(-32, 32, -16, 16)
@@ -333,20 +337,29 @@ class PanelReader(private val ctx: Context) {
         }.isSuccess
     }
 
-    fun saveDigitTpl(ch: Char, q: ByteArray, auto: Boolean = false): Boolean {
-        if (ch !in '0'..'9' || q.size != PW * PH) return false
+    /**
+     * 存一条数字样本；回存成的文件名（失败 null）。
+     * 1.0.12j：文件名带来源后缀 —— 手动教 `_m`、自动学 `_a`，样本页靠它分「自动/手动」；
+     * 自动封顶 4 张只数 `_a`（不再把手动样本算进名额）。
+     */
+    fun saveDigitTpl(ch: Char, q: ByteArray, auto: Boolean = false): String? {
+        if (ch !in '0'..'9' || q.size != PW * PH) return null
         val dir = localDir("digit_rows")
         if (auto) {
             val c = digitAutoCount[ch] ?: 0
-            if (c >= 4) return false
-            val have = dir.listFiles()?.count { it.name.endsWith(".png") && it.name[0] == ch } ?: 0
-            if (have >= 4) return false
+            if (c >= 4) return null
+            // 只数自动的：新自动 `_a` ＋ 旧的无后缀；手动教的 `_m` 不占名额
+            val have = dir.listFiles()?.count {
+                it.name.startsWith("${ch}_") && it.name.endsWith(".png") && !it.name.endsWith("_m.png")
+            } ?: 0
+            if (have >= 4) return null
         }
-        val f = java.io.File(dir, "${ch}_${System.currentTimeMillis()}.png")
-        if (!writeDigit(f, q)) return false
+        val nm = "${ch}_${System.currentTimeMillis()}${if (auto) "_a" else "_m"}.png"
+        val f = java.io.File(dir, nm)
+        if (!writeDigit(f, q)) return null
         if (auto) digitAutoCount[ch] = (digitAutoCount[ch] ?: 0) + 1
         tpls = tpls + Tpl(ch, q)
-        return true
+        return nm
     }
 
     private fun loadDir(dir: String): List<NameTpl> {
@@ -644,9 +657,19 @@ class PanelReader(private val ctx: Context) {
             if (bestAt >= 0 && bestAvg >= bandH * 1.5f && bestDev <= 0.12f) {
                 val centers = IntArray(5) { cents[bestAt + it] }
                 // 实测红块左右边界：取中间那条，中心上下各 0.2 个行高
-                val rx = measureBandX(px, w, wx, centers[2], bandH, h) ?: return null
-                val tops = IntArray(5) { centers[it] - bandH / 2 }
-                return RedGeom(centers, tops, rx[0], rx[1], bandH)
+                val rx = measureBandX(px, w, wx, centers[2], bandH, h)
+                if (rx != null) {
+                    val sF = minOf(w / CANVAS_W, h / CANVAS_H)
+                    val predW = BAR_AT_1X * sF
+                    val rw = rx[1] - rx[0] + 1
+                    // 1.0.12u：条宽必须跟公式预测（156×s）对得上，否则说明量到了背景杂色，
+                    // 不直接信，落到单锚起推那条带先验校验的路（同样过不了就宁可空）。
+                    if (rw >= predW * 0.75f && rw <= predW * 1.25f) {
+                        val tops = IntArray(5) { centers[it] - bandH / 2 }
+                        return RedGeom(centers, tops, rx[0], rx[1], bandH)
+                    }
+                    YzLog.d("YZ", "快路径条宽异常 rw=$rw predW=${"%.1f".format(predW)} x=${rx[0]}..${rx[1]} 转单锚起推")
+                }
             }
         }
 
@@ -656,12 +679,27 @@ class PanelReader(private val ctx: Context) {
         return inferFromChain(px, w, h, wx, bands)
     }
 
-    /** 量一条红带的左右边界：取带中心上下各 1/5 带高那几行里红像素的 x 范围 */
+    /**
+     * 量一条红带的左右边界（1.0.12u 改）。
+     *
+     * ⚠️ 老写法（≤12t）：取中心上下各 1/5 带高那几行里**所有**红像素的 min/max x。
+     *    2026-12-24 景趣（换成带红花的那个）实测：时间数字背后透出的红花花瓣只要卡到红阈值，
+     *    右边界就从 301 被拉到 584 左右，条宽 185 → 469（约 2.5 倍），后面所有时间格位和
+     *    名字窗按错条宽放大，整行名字全认不出、时间全靠 rescueTime 硬猜（00:00:01 那种）。
+     *    截屏 PNG 上花瓣差一点不过线（r-b=47），所以离线/截屏一直复现不出；VirtualDisplay
+     *    的 ARGB 帧上就过了线。
+     *
+     * 新写法：整条红带高度内按列统计，这一列至少 30% 的行是红才算「条身」，
+     *    取最长连续段（可跨 ≤ 带高/12 的缝，徽章里白字笔画会挖出几个空列）。
+     *    徽章是实心红块，列占比 0.38~1.0；花瓣碎片只在几行出现，占比低且段短，自然被切掉。
+     */
     private fun measureBandX(px: IntArray, w: Int, wx: Int, yc: Int, bandH: Int, h: Int): IntArray? {
-        val y0 = (yc - bandH / 5).coerceAtLeast(0)
-        val y1 = (yc + bandH / 5).coerceAtMost(h - 1)
-        var rx0 = Int.MAX_VALUE
-        var rx1 = -1
+        val half = (bandH * 0.42f).toInt()
+        val y0 = (yc - half).coerceAtLeast(0)
+        val y1 = (yc + half).coerceAtMost(h - 1)
+        val rows = y1 - y0 + 1
+        if (rows < 4) return null
+        val col = IntArray(wx)
         for (y in y0..y1) {
             val base = y * w
             for (x in 0 until wx) {
@@ -669,13 +707,27 @@ class PanelReader(private val ctx: Context) {
                 val r = (v shr 16) and 0xFF
                 val gg = (v shr 8) and 0xFF
                 val b = v and 0xFF
-                if (r > 110 && r - gg > 55 && r - b > 55) {
-                    if (x < rx0) rx0 = x
-                    if (x > rx1) rx1 = x
-                }
+                if (r > 110 && r - gg > 55 && r - b > 55) col[x]++
             }
         }
-        return if (rx1 < 0) null else intArrayOf(rx0, rx1)
+        val need = (rows * 0.30f).toInt().coerceAtLeast(2)
+        val bridge = max(2, bandH / 12)
+        var bestS = -1
+        var bestE = -1
+        var runS = -1
+        var lastOn = -1
+        for (x in 0 until wx) {
+            if (col[x] >= need) {
+                if (runS < 0) runS = x
+                else if (x - lastOn > bridge) {
+                    if (lastOn - runS > bestE - bestS) { bestS = runS; bestE = lastOn }
+                    runS = x
+                }
+                lastOn = x
+            }
+        }
+        if (runS >= 0 && lastOn - runS > bestE - bestS) { bestS = runS; bestE = lastOn }
+        return if (bestS < 0) null else intArrayOf(bestS, bestE)
     }
 
     /** 一条红带：中心 y、上下界、左右界 */
@@ -786,14 +838,21 @@ class PanelReader(private val ctx: Context) {
             }
             if (cnt >= 3) lastX = x
         }
+        // 1.0.12l：先量第二行（名字行）的白点数 —— 待机行 0，在途行 1500 往上（同 readRowAuto 的门限 40）
+        val nameInkCount = nameInk(g, y0, sx, sy)
         if (lastX < (LONG_END_X * sx).toInt()) {
             // 不是「远征中」，但还得再分一层：**真的在家** 还是 **这一帧没读对**。
             // 游戏里待机那一行，红标签底下第二行本来就是空的 —— 一个字都没有。
             // 反过来，只要是派出去了，那行一定有「XX的记忆 某条远征」，笔画上千。
             // 实测：待机行 0，有名字的行 1500 往上，中间一大段空档，40 这个门限很安全。
-            val ink = nameInk(g, y0, sx, sy)
-            return Row(no, false, null, null, idle = ink < 40)
+            return Row(no, false, null, null, idle = nameInkCount < 40)
         }
+        // ⚠️ 1.0.12l（2026-12-23）：第二行一个字都没有 → 这一行不是在途，当「在家·待机」。
+        //   撞出来的场景：「有队员正在修复中」七个白字比「待机中」长，右缘越过 LONG_END_X（实测 514 > 400），
+        //   被当成「远征中、但时间读不出」→ Data 那边按「这一帧没读对，一律不动」→ 2 队的旧到点时刻
+        //   永远挂着「已结束·可收」。在途行第二行有「XX的记忆 地名」两千个白点往上，修复中/待机行 0，
+        //   中间空档很大（readRowAuto 1.0.8f 早就这么判，legacy 这条老路径少了这一段）。
+        if (nameInkCount < 40) return Row(no, false, null, null, idle = true)
 
         // 时间：按固定格位取六个数字
         val a0 = (TIME_X0 * sx).toInt()
@@ -865,14 +924,14 @@ class PanelReader(private val ctx: Context) {
         var clock: String? = if (validClock(s6)) s6 else null
         var timeSc = sc
         var timeGuess = false
+        // 1.0.14f（12-27 回归后修）：先把「待机行」认出来 —— 名字行（第二行）一个字都没有 → 这队在家。
+        //   以前这道门只在 clock == null 时生效；实测 2340×1080 / 1600×720 / 1440×900 白天 / 1024×768
+        //   四档：待机行的「待机中」被**快路径**直接读成 11:11:11（不走滑窗），clock 非空就绕过了这道门，
+        //   进了「在途」分支 → 读到名字空 → 读不全 30 秒超时。现在拿到 clock 后、认名字前无条件先看名字行：
+        //   待机行名字行 0 个白点，在途行 1500 往上（12-15 实测），40 这个门限不动。
+        val nlInk0 = nameLineInk(g, cy, redX0, redX1)
+        if (nlInk0 < 40) return Row(no, false, null, null, idle = true)
         if (clock == null) {
-            // ⚠️ 1.0.8f（2026-12-17）：滑窗之前先看第二行（名字行）—— 它就是「在家」和「在途」的分界线。
-            //   1600×900 MuMu 实测（第一/二部队待机中 + 三四五远征中，1.0.8e 现场复现）：
-            //   待机行第二行一个字都没有（nameLineInk < 40），可它的「待机中」三个白字落在滑窗能扫到的位置，
-            //   rescueTime 逐格硬猜，凑出 11:11:11（面板行 1:?:11:11:11）→ 待机行变成「running 但 code=null」，
-            //   doneCount 永远差这两队 → 悬浮窗卡在「还没读全 3/5」。先判待机，滑窗根本没机会去猜。
-            val nlInk0 = nameLineInk(g, cy, redX0, redX1)
-            if (nlInk0 < 40) return Row(no, false, null, null, idle = true)
             // 1.0.8b 补救：快路径没读全，才让每格左右滑窗再认一次。
             // 滑出来的字一律是「猜」的 —— 要 Data 那边两帧对上才写。
             val r = rescueTime(img, redX1 - redX0 + 1, redX1, base)
@@ -899,14 +958,8 @@ class PanelReader(private val ctx: Context) {
                 timeGuess = timeGuess, nameGuess = nh.guess
             )
         }
-        // ⚠️ 2026-12-15 修：原来待机靠 buildRowImg 的 rightInk<40 判 ——「待机中」的「中」字
-        //    右缘正好压着时间窗左边界（wx0 = redX1 + 0.70×条宽 取整），放大 4 倍后几十个
-        //    白点轻松过 40，待机行被当成「在途但读不出」，旧数据就一直挂着「已结束·可收」。
-        //    现在改看第二行（名字行）：待机行第二行一个字都没有（1600×900 实测 0 个白点），
-        //    在途行有「XX的记忆 地名」两千个往上 —— 这才是「在家」和「没读到」的分界。
-        val nlInk = nameLineInk(g, cy, redX0, redX1)
-        if (nlInk < 40) return Row(no, false, null, null, idle = true)
-        YzLog.w("YZ", "AUTO 行$no 读不出 $s6 分$sc nl=$nlInk")
+        // 走到这里说明名字行有字（上面已经判过待机），但时间既没读出也没猜出。
+        YzLog.w("YZ", "AUTO 行$no 读不出 $s6 分$sc nl=$nlInk0")
         return Row(no, true, null, null, sc)
     }
 
@@ -1430,15 +1483,15 @@ class PanelReader(private val ctx: Context) {
      *   名字：整行名字切出来，存成 name_rows/<code>.png。
      * 只会在截图本来就是这个分辨率/面板时成功；返回是否学进了至少一样。
      */
-    fun learnFromShot(bmp: Bitmap, no: Int, clock: String?, code: String?): Boolean {
-        if (no !in 1..5) return false
+    fun learnFromShot(bmp: Bitmap, no: Int, clock: String?, code: String?): List<String> {
+        val out = ArrayList<String>()
+        if (no !in 1..5) return out
         val g = grayOf(bmp)
-        val rg = findRedGeom(bmp) ?: return false
+        val rg = findRedGeom(bmp) ?: return out
         val i = no - 1
-        if (!rg.real[i]) return false
+        if (!rg.real[i]) return out
         val cy = rg.centers[i]
         val redW = rg.x1 - rg.x0 + 1
-        var ok = false
         if (validClock(clock)) {
             val base = calibrateBase(g, cy, rg.h, rg.x0, rg.x1)
             val img = buildRowImg(g, cy, rg.h, rg.x0, rg.x1)
@@ -1450,15 +1503,81 @@ class PanelReader(private val ctx: Context) {
                     val a = ((left - img.wx0) * UP).roundToInt().coerceIn(0, img.uw - 2)
                     val b = ((right - img.wx0) * UP).roundToInt().coerceIn(a + 1, img.uw)
                     val q = pickCell(img.bin, img.uw, img.uh, a, b, minH) ?: continue
-                    if (saveDigitTpl(clock!![k], q, auto = false)) ok = true
+                    val nm = saveDigitTpl(clock!![k], q, auto = false)
+                    if (nm != null) out.add("digit_rows/$nm")
                 }
             }
         }
         if (!code.isNullOrBlank()) {
             val patch = namePatchFromFrame(g, cy, rg.x0, rg.x1, code!!)
-            if (patch != null && saveNameTpl(code, patch)) ok = true
+            if (patch != null && saveNameTpl(code, patch)) out.add("name_rows/$code.png")
         }
-        return ok
+        return out
+    }
+
+    // ---- 1.0.12j：样本管理（样本页看 / 删本机学到的数字与地名样本） ----
+
+    /** 一条本机样本；rel＝相对 localDir 的路径（如 digit_rows/7_1735…_m.png） */
+    data class SampleFile(
+        val dir: String, val name: String, val key: String,
+        val auto: Boolean, val early: Boolean, val at: Long
+    ) {
+        val rel: String get() = "$dir/$name"
+    }
+
+    /** 扫本机学到的样本：digit_rows/<数字>_<ts>[_m|_a].png、name_rows/<编号>[_auto].png；内置 assets 不算 */
+    fun localSampleList(): List<SampleFile> {
+        val out = ArrayList<SampleFile>()
+        for (f in localDir("digit_rows").listFiles() ?: emptyArray()) {
+            if (!f.name.endsWith(".png")) continue
+            val base = f.name.removeSuffix(".png")
+            val key = base.substringBefore('_')
+            if (key.isEmpty() || !key[0].isDigit()) continue
+            val auto = base.endsWith("_a")
+            val early = !auto && !base.endsWith("_m")
+            val at = base.substringAfter('_', "").substringBefore('_').toLongOrNull() ?: f.lastModified()
+            out.add(SampleFile("digit_rows", f.name, key, auto, early, at))
+        }
+        for (f in localDir("name_rows").listFiles() ?: emptyArray()) {
+            if (!f.name.endsWith(".png")) continue
+            val base = f.name.removeSuffix(".png")
+            val auto = base.endsWith("_auto")
+            val key = if (auto) base.removeSuffix("_auto") else base
+            out.add(SampleFile("name_rows", f.name, key, auto, false, f.lastModified()))
+        }
+        return out.sortedWith(
+            compareBy<SampleFile>({ if (it.dir == "digit_rows") 0 else 1 }, { it.key }, { it.at })
+        )
+    }
+
+    /** 删掉指定的本机样本（rel 形如 digit_rows/… 或 name_rows/…）；删完立刻重读内存模板；回删掉几条 */
+    fun deleteSamples(rels: Collection<String>): Int {
+        var n = 0
+        for (rel in rels) {
+            val cut = rel.indexOf('/')
+            if (cut <= 0) continue
+            val f = java.io.File(localDir(rel.substring(0, cut)), rel.substring(cut + 1))
+            if (f.exists() && f.delete()) n++
+        }
+        if (n > 0) {
+            digitAutoCount.clear()
+            reloadAll()
+        }
+        return n
+    }
+
+    /** 清掉本机学的「自动样本」：digit_rows 里 _a 结尾的 ＋ name_rows 里 _auto 结尾的；手动教的不动 */
+    fun deleteAllAutoSamples(): Int =
+        deleteSamples(localSampleList().filter { it.auto }.map { it.rel })
+
+    /** 清掉全部本机样本：自己学 / 自己教的全删；内置 assets 模板不动 */
+    fun deleteAllLocalSamples(): Int =
+        deleteSamples(localSampleList().map { it.rel })
+
+    /** 删完样本 / 改完模板后重读内存（不重读的话本进程还拿旧模板比对） */
+    fun reloadAll() {
+        loadTemplates()
+        loadNameTemplates()
     }
 
     /** 从一帧里切出这一行名字的归一化图（160×11）：几档阈值里挑跟该编号现有模板最像的那一档 */
@@ -1531,7 +1650,10 @@ class PanelReader(private val ctx: Context) {
             gv[i] = (((c shr 16) and 0xFF) * 299 + ((c shr 8) and 0xFF) * 587 + (c and 0xFF) * 114) / 1000
         }
         val soft = blur3(gv, uw, uh)
-        val th = otsu(soft)
+        // 1.0.12t：第一行数字压在顶部灰绿横条上（中灰底 ~90）→ Otsu 阈值被打到 63，整格全白、六位全废。
+        //   跟 buildRowImg（12-18）同一招：亮档 99 分位×0.55 兜底（白字 → ~137），刀口落回灰底与白字之间；
+        //   其他行 otsu 本来就更高，不受影响。
+        val th = maxOf(otsu(soft), brightFloor(soft))
         val bin = ByteArray(uw * uh)
         for (i in soft.indices) bin[i] = (if (soft[i] > th) 255 else 0).toByte()
 
@@ -1625,11 +1747,52 @@ class PanelReader(private val ctx: Context) {
             if (s > b1) { b2 = b1; c2 = c1; b1 = s; c1 = ('0' + i) }
             else if (s > b2) { b2 = s; c2 = ('0' + i) }
         }
-        if (b1 < CHAR_MIN || b1 - b2 < CHAR_MARGIN) {
+        val mg = b1 - b2
+        // 1.0.12r：余量很大（≥0.25）时分数放宽到 0.76（E3 末位「1」0.759/余量 0.33 原被 0.82 挡掉）
+        val okScore = b1 >= CHAR_MIN || (b1 >= CHAR_MIN_LOOSE && mg >= CHAR_MARGIN_WIDE)
+        if (!okScore || mg < CHAR_MARGIN) {
             YzLog.w("YZ", "CHAR? 最像$c1 %.3f，其次$c2 %.3f".format(b1, b2))
-            return Cls('?', c1, b1, b1 - b2)
+            return Cls('?', c1, b1, mg)
         }
-        return Cls(c1, c1, b1, b1 - b2)
+        return Cls(c1, c1, b1, mg)
+    }
+
+    // ---------- 1.0.12k：天守阁右栏数字用 ----------
+
+    /** 单字比对结果：ch='?' 表示没过门槛；best 是最像的数字；score 最高分；margin 与第二名分差 */
+    data class DigitScore(val ch: Char, val best: Char, val score: Double, val margin: Double)
+
+    /**
+     * 跟 classify 同一套 tpls（内置 panel_digits ＋ 本机 digit_rows），
+     * 只是门槛由调用方给 —— 右栏字号不同，门槛单独调（TenshuReader.DIGIT_TH）。
+     * 右栏只认、不往字库写样本。
+     */
+    fun classifyDigit(q: ByteArray, minScore: Double, minMargin: Double): DigitScore {
+        if (tpls.isEmpty()) return DigitScore('?', '?', 0.0, 0.0)
+        val per = digitScores(q)
+        var b1 = -2.0; var b2 = -2.0; var c1 = '?'; var c2 = '?'
+        for (i in 0..9) {
+            val s = per[i]
+            if (s < -1.0) continue
+            if (s > b1) { b2 = b1; c2 = c1; b1 = s; c1 = ('0' + i) }
+            else if (s > b2) { b2 = s; c2 = ('0' + i) }
+        }
+        val mg = b1 - b2
+        return if (b1 >= minScore && mg >= minMargin) DigitScore(c1, c1, b1, mg)
+        else DigitScore('?', c1, b1, mg)
+    }
+
+    /** 每个数字的最高分（诊断用；-1 表示没有该数字的模板） */
+    fun digitScores(q: ByteArray): DoubleArray {
+        val per = DoubleArray(10) { -1.0 }
+        if (q.size != PW * PH) return per
+        for (t in tpls) {
+            val i = t.ch - '0'
+            if (i !in 0..9) continue
+            val s = ncc0(q, t.v)
+            if (s > per[i]) per[i] = s
+        }
+        return per
     }
 
     private fun blur3(src: IntArray, w: Int, h: Int): IntArray {

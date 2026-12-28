@@ -31,13 +31,45 @@ object Alarms {
         )
     }
 
+    /** 1.0.12o：天守阁槽位的闹钟（requestCode 100+槽*2+提前，跟远征 1..10 分开） */
+    private fun tshPi(ctx: Context, slot: Int, lead: Boolean, due: Long): PendingIntent {
+        val i = Intent(ctx, AlarmReceiver::class.java).apply {
+            putExtra("tsh", slot)
+            putExtra("tshDue", due)
+            putExtra("lead", lead)
+        }
+        val code = 100 + slot * 2 + if (lead) 1 else 0
+        return PendingIntent.getBroadcast(
+            ctx, code, i,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
     fun scheduleAll(ctx: Context) {
         val am = ctx.getSystemService(AlarmManager::class.java) ?: return
         val p = Prefs(ctx)
-        Teams.list.filter { it.arranged }.forEach { t ->
-            setExact(am, t.dueAt, pi(ctx, t.no, false))
-            if (p.leadMinutes > 0) {
-                setExact(am, t.dueAt - p.leadMinutes * 60_000L, pi(ctx, t.no, true))
+        val now = System.currentTimeMillis()
+        // 远征监控开着才排远征的（只开天守阁监管时不能把远征的旧数据也排上）
+        if (p.monitoring) {
+            Teams.list.filter { it.arranged }.forEach { t ->
+                setExact(am, t.dueAt, pi(ctx, t.no, false))
+                if (p.leadMinutes > 0) {
+                    setExact(am, t.dueAt - p.leadMinutes * 60_000L, pi(ctx, t.no, true))
+                }
+            }
+        }
+        // 1.0.12o：天守阁到点（只排在跑的、且这个槽的提醒开关开着）
+        if (p.tenshuMonitoring) {
+            for (i in Tenshu.VALID_SLOTS) {
+                if (!Tenshu.isNotifyOn(p, i)) continue
+                if (Tenshu.statusOf(i) != Tenshu.ST_RUN) continue
+                val due = Tenshu.dueAt[i]
+                if (due <= now) continue
+                setExact(am, due, tshPi(ctx, i, false, due))
+                if (p.tenshuLead > 0) {
+                    val leadAt = due - p.tenshuLead * 60_000L
+                    if (leadAt > now) setExact(am, leadAt, tshPi(ctx, i, true, due))
+                }
             }
         }
     }
@@ -53,10 +85,24 @@ object Alarms {
 
     fun cancelAll(ctx: Context) {
         val am = ctx.getSystemService(AlarmManager::class.java) ?: return
-        Teams.list.filter { it.arranged }.forEach { t ->
-            am.cancel(pi(ctx, t.no, false))
-            am.cancel(pi(ctx, t.no, true))
+        // 1.0.14a：按 1..5 无条件撤 —— 一键清空之后 Teams 里已经没有 arranged 的队了，
+        // 还按「现在 arranged 的队」遍历就会漏掉之前那 5 队挂着的闹钟。
+        for (no in 1..5) {
+            am.cancel(pi(ctx, no, false))
+            am.cancel(pi(ctx, no, true))
         }
+        // 1.0.12o：天守阁的也一起撤（槽 0..8 都撤，不管现在开没开）
+        for (i in 0..8) {
+            am.cancel(tshPi(ctx, i, false, 0L))
+            am.cancel(tshPi(ctx, i, true, 0L))
+        }
+    }
+
+    /** 1.0.14a：一键清空之后重排 —— 先撤旧闹钟，再按现在的数据和开关重排 */
+    fun rebuild(ctx: Context) {
+        cancelAll(ctx)
+        val p = Prefs(ctx)
+        if (!p.useService && (p.monitoring || p.tenshuMonitoring)) scheduleAll(ctx)
     }
 
     // ── 精确闹钟：Android 12 起的特殊权限 ────────────────────
@@ -99,11 +145,31 @@ class AlarmReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent) {
         Teams.init(ctx)
         Notifier.ensure(ctx)
+        val p = Prefs(ctx)
+        val lead = intent.getBooleanExtra("lead", false)
+
+        // 1.0.12o：天守阁的闹钟
+        val tshSlot = intent.getIntExtra("tsh", -1)
+        if (tshSlot >= 0) {
+            Tenshu.load(ctx)
+            if (!p.tenshuMonitoring) return
+            if (!Tenshu.isNotifyOn(p, tshSlot)) return
+            // 槽已经不在跑（收到 / 空闲 / 校准过了）→ 不响
+            if (Tenshu.statusOf(tshSlot) != Tenshu.ST_RUN) return
+            val due = intent.getLongExtra("tshDue", 0L)
+            val cur = Tenshu.dueAt[tshSlot]
+            // 同一次派发（倒计时会有一两秒漂移）；换了新一趟的情况已被 FLAG_UPDATE_CURRENT 替换掉
+            if (due > 0L && kotlin.math.abs(cur - due) > 5000L) return
+            if (lead) Notifier.notifyTshSoon(ctx, tshSlot, p.tenshuLead, p.mode, p.tenshuTone, p.tenshuCustomUri)
+            else {
+                Tenshu.markDone(tshSlot)
+                Notifier.notifyTshDue(ctx, tshSlot, p.mode, p.tenshuTone, p.tenshuCustomUri)
+            }
+            return
+        }
 
         val no = intent.getIntExtra("team", -1)
-        val lead = intent.getBooleanExtra("lead", false)
         val t = Teams.list.firstOrNull { it.no == no } ?: return
-        val p = Prefs(ctx)
 
         if (lead) Notifier.notifySoon(ctx, t, p.leadMinutes, p.mode, p.tone)
         else Notifier.notifyDue(ctx, t, p.mode, p.tone)
