@@ -339,43 +339,21 @@ fun SettingsScreen(
             // 这一个是给玩家看的证据，不是装饰：他自己看见截的是「状况」那一页，
             // 比我们说一百句「只读远征、不看别的」都管用（12-12 小昼定的）。
             val shotPath = remember(tick) { RecogState.shotPath }
-            if (shotPath.isNotBlank()) {
-                val f = remember(shotPath) { java.io.File(shotPath) }
-                if (f.exists()) {
-                    var zoom by remember { mutableStateOf(false) }
-                    val bmp = remember(shotPath, f.lastModified()) {
-                        runCatching {
-                            android.graphics.BitmapFactory.decodeFile(f.absolutePath)
-                        }.getOrNull()
-                    }
-                    if (bmp != null) {
-                        Spacer(Modifier.height(14.dp))
-                        Text("它读到的那一帧（点一下放大）", fontSize = 10.sp, color = FAINT)
-                        Spacer(Modifier.height(5.dp))
-                        Image(
-                            bitmap = bmp.asImageBitmap(),
-                            contentDescription = "上一次读到的画面",
-                            contentScale = androidx.compose.ui.layout.ContentScale.Fit,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(190.dp)
-                                .border(1.dp, BORDER, RoundedCornerShape(10.dp))
-                                .clickable { zoom = true }
-                        )
-                        if (zoom) {
-                            androidx.compose.ui.window.Dialog(onDismissRequest = { zoom = false }) {
-                                Image(
-                                    bitmap = bmp.asImageBitmap(),
-                                    contentDescription = null,
-                                    contentScale = androidx.compose.ui.layout.ContentScale.Fit,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { zoom = false }
-                                )
-                            }
-                        }
-                    }
-                }
+            ShotCard("它读到的那一帧（点一下放大）", shotPath)
+
+            // ── 2026-12-30：没认出来时实际截到的那一帧 ──
+            // 原来 last_fail.jpg 注释写着「只给排查，不进界面」，玩家报「读不全」时
+            // 我们看不见它到底截到了什么。现在直接摆出来：一张检查页截图就能定案，
+            // 不用开 VERBOSE、不向玩家要任何日志（小昼点头）。
+            val failPath = remember(tick) { RecogState.failPath }
+            val failReason = remember(tick) { RecogState.failReason }
+            if (failPath.isNotBlank()) {
+                ShotCard("这一帧它截到了什么 · 没认出来（点一下放大）", failPath, failReason)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "把设置页这一张截给我们，就能看出它卡在哪一关 —— 不用日志。",
+                    fontSize = 10.sp, color = FAINT
+                )
             }
 
             // ── 说明 ──
@@ -521,6 +499,51 @@ internal fun Chip(text: String, on: Boolean, compact: Boolean, onClick: () -> Un
         contentAlignment = Alignment.Center
     ) {
         Text(text, fontSize = 13.sp, color = if (on) Color.White else DIM)
+    }
+}
+
+/** 检查页里的一张实截帧：点一下放大。读到的那一帧、没认出来的那一帧共用。 */
+@Composable
+private fun ShotCard(label: String, path: String, note: String = "") {
+    if (path.isNotBlank()) {
+        val f = remember(path) { java.io.File(path) }
+        if (f.exists()) {
+            var zoom by remember { mutableStateOf(false) }
+            val bmp = remember(path, f.lastModified()) {
+                runCatching { android.graphics.BitmapFactory.decodeFile(f.absolutePath) }.getOrNull()
+            }
+            if (bmp != null) {
+                Spacer(Modifier.height(14.dp))
+                Text(label, fontSize = 10.sp, color = FAINT)
+                if (note.isNotBlank()) {
+                    Spacer(Modifier.height(3.dp))
+                    Text(note, fontSize = 11.sp, color = DIM, lineHeight = 16.sp)
+                }
+                Spacer(Modifier.height(5.dp))
+                Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = label,
+                    contentScale = androidx.compose.ui.layout.ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(190.dp)
+                        .border(1.dp, BORDER, RoundedCornerShape(10.dp))
+                        .clickable { zoom = true }
+                )
+                if (zoom) {
+                    androidx.compose.ui.window.Dialog(onDismissRequest = { zoom = false }) {
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = null,
+                            contentScale = androidx.compose.ui.layout.ContentScale.Fit,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { zoom = false }
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 

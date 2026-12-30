@@ -33,6 +33,10 @@ import kotlin.math.roundToInt
  * 再过一道「分数 + 分差」双门槛，不够就吐 ?，宁可不写，不写错。
  */
 class PanelReader(private val ctx: Context) {
+    /** 2026-12-30：最近一帧「面板为什么没认出来」的实报原因，给设置页检查页显示用。
+     *  只记原因，不改任何识别结果；不开 VERBOSE 日志玩家也能看见卡在哪一关。 */
+    @Volatile var lastFailReason = ""
+
     data class Row(
         val no: Int,
         val running: Boolean,
@@ -500,7 +504,10 @@ class PanelReader(private val ctx: Context) {
         val gw = bmp.width
         val gh = bmp.height
         // 竖屏（游戏没在前台 / 还没转过来）就别当面板看，交给页面识别去报尺寸
-        if (gw <= gh) return null
+        if (gw <= gh) {
+            lastFailReason = "竖屏画面 ${gw}×${gh} —— 游戏横过来再点「读取状况」"
+            return null
+        }
         val sx = gw / BASE_W
         val sy = gh / BASE_H
         val g = grayOf(bmp)
@@ -508,9 +515,11 @@ class PanelReader(private val ctx: Context) {
         // 1) 找五条红标签（行投影）
         val rg = findRedGeom(bmp)
         if (rg == null) {
+            lastFailReason = "横屏 ${gw}×${gh} 里没找到左侧五条红带 —— 先在游戏里点开「状况」页"
             YzLog.d("YZ", "findRedGeom null ${gw}x$gh")
             return null
         }
+        lastFailReason = ""
 
         // 正好 2160×1080 走老路径：那条路在他那台 MIX 2S 上已验证，连远征名字一起认。
         // 别的尺寸一律走格位路径 —— 老路径里所有坐标都乘 sx，而实测界面是按 dp 排的，

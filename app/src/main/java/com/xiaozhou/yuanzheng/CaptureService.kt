@@ -46,6 +46,12 @@ object RecogState {
     @Volatile var shotPath = ""
     @Volatile var shotAt = 0L
 
+    /** 2026-12-30：没认出来那一帧的实截画面与原因，给检查页显示。
+     *  不开 VERBOSE、不向玩家要日志，一张检查页截图就能看见它到底截到了什么。 */
+    @Volatile var failPath = ""
+    @Volatile var failAt = 0L
+    @Volatile var failReason = ""
+
     /** 1.0.8b：本轮「有结论」的队数（待机，或时间＋地名都认出）＋ 本轮是否读全过（读全过灯就不熄） */
     @Volatile var doneCount = 0
     @Volatile var allDone = false
@@ -355,6 +361,7 @@ class CaptureService : Service() {
                 // 面板优先：左侧五条红标签一出现，就直接读五队时间。
                 // 这是「只看这一张图」那条路 —— 不用翻 5 个区域、4 张卡。
                 val rows = panel?.read(cropped)
+                RecogState.failReason = panel?.lastFailReason.orEmpty()
                 if (rows == null) {
                     // 诊断（12-13 晚加）：面板读不出来时，先看这一帧到底是什么。
                     // 红像素 = 游戏左侧那五条红标签；均亮 = 是不是黑屏。
@@ -435,6 +442,9 @@ class CaptureService : Service() {
                     //   两帧确认根本没机会跑，盘里一直是 -2。现在：五队有结论 且 没有待确认
                     //   的队，才亮「已读全」；有 pending 就继续读下一帧把它们确认掉。
                     RecogState.panelWrote = wrote
+                    // 认出来了就把上一帧的失败画面收起，检查页只摆当前有效的证据
+                    RecogState.failReason = ""
+                    RecogState.failPath = ""
                     RecogState.line = "状况面板"
                     RecogState.detail = RecogState.panelLine
                     RecogState.gameLine = "状况面板"
@@ -504,10 +514,18 @@ class CaptureService : Service() {
                         //    整块缓冲宽）。平板 2000×1200 实测 bmp=2304×1200 → 界面写「截到的是 2304×1200」，
                         //    存盘的 last_fail.jpg 也是带右边 304px 空白的 2304×1200（就是那张「2304×1200 黑帧」）。
                         //    真尺寸只认 cropped（=屏幕尺寸）。
-                        RecogState.detail = if (res.page.startsWith("size_"))
-                            "截到的是 ${cropped.width}×${cropped.height}，不是横屏游戏画面 —— " +
-                                "先在游戏里点开「状况」页，再点「读取状况」"
-                        else describe(res)
+                        // ⚠️ 2026-12-30（小昼点头）：原来对 size_ 一律套「不是横屏游戏画面」，
+                        //    明明是横屏、只是找不到五条红带也说成竖屏，骗人。改成分情况实报：
+                        //    竖屏 → PanelReader 报竖屏；红带没找到 → 报没找到五条红带；
+                        //    尺寸不符 → 补上实际尺寸与内置 2160×1080 不符；并指向下面的实截帧。
+                        RecogState.detail = if (res.page.startsWith("size_")) {
+                            val why = RecogState.failReason.ifBlank {
+                                "画面尺寸 ${cropped.width}×${cropped.height} 与内置 2160×1080 不符"
+                            }
+                            val sizeNote = if (why.contains("内置 2160×1080")) ""
+                            else "；这一帧 ${cropped.width}×${cropped.height} 与内置 2160×1080 不符"
+                            "$why$sizeNote —— 下方「这一帧它截到了什么」就是它实际看到的画面"
+                        } else describe(res)
 
                         // 只留「游戏里的页」，unknown / 尺寸不符 不算
                         val okPage = !res.page.startsWith("unknown") && !res.page.startsWith("size_")
@@ -521,7 +539,8 @@ class CaptureService : Service() {
                         //    之前这里连 size_ / unknown 也存 —— 授权刚点完、AuthActivity 还
                         //    没关的那 0.4 秒被抓成 last_shot.jpg；5 秒节流又让后面真正的游戏帧
                         //    来不及盖掉它，设置页就摆着一张「共享整个屏幕」引导页，看着像假读数。
-                        //    没认出来的帧改存 last_fail.jpg（只给排查，不进界面）。
+                        //    没认出来的帧改存 last_fail.jpg；2026-12-30 起也进检查页，
+                        //    让玩家一张截图就让我们看见它到底截到了什么（不开 VERBOSE、不要日志）。
                         if (okPage && now - RecogState.shotAt > 3000) {
                             runCatching {
                                 val f = shotFile()
@@ -538,6 +557,8 @@ class CaptureService : Service() {
                                 java.io.FileOutputStream(f).use {
                                     cropped.compress(Bitmap.CompressFormat.JPEG, 80, it)
                                 }
+                                RecogState.failPath = f.absolutePath
+                                RecogState.failAt = now
                             }
                         }
 

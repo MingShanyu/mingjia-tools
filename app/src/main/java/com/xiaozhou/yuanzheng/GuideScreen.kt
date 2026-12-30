@@ -67,7 +67,7 @@ data class GuideDoc(val no: String, val file: String, val title: String, val hid
 
 val GuideDocs = listOf(
     // 1.0.13：文件编号 00 → 赞助信排目录第一篇、公开显示（不再藏在《更新发布地》的卡片里）
-    GuideDoc("00", "00_特殊的赞助请求：让本丸动起来_2026.12.28.md", "特殊的赞助请求：让本丸动起来"),
+    GuideDoc("00", "00_写给愿意赞助的人的一封信.md", "写给愿意赞助的人的一封信"),
     GuideDoc("01", "1_我们的初衷.md", "我们的初衷"),
     GuideDoc("02", "2_需要的权限.md", "需要的权限"),
     GuideDoc("03", "3_鸣家工具屋使用教程.md", "使用教程"),
@@ -82,6 +82,7 @@ val GuideDocs = listOf(
     // 12-28：赞助信里的 [[快速寻找我]]、[[快速赞助通道]] —— 藏在 16_赞助内容页，不进目录，从正文链接／副官页「赞助我们」进
     GuideDoc("--", "快速寻找我.md", "快速寻找我", hidden = true),
     GuideDoc("--", "快速赞助通道.md", "快速赞助通道", hidden = true),
+    GuideDoc("--", "想要赞助的初衷.md", "想要赞助的初衷", hidden = true),
 )
 
 private fun guideRead(ctx: Context, file: String): String =
