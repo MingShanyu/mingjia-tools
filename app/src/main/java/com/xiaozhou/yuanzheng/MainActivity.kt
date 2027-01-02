@@ -396,8 +396,11 @@ fun App() {
             adjName = adjName
         )
 
+        // 2027-01-01：底栏「鸣山雨」与「副官」之间插入的「日历」页（最简月历）
+        tab == 2 -> CalendarScreen(tab, { tab = it }, tenshuName, adjName)
+
         // 1.0.12a：副官页（工具都在这儿）
-        tab == 2 -> AdjutantScreen(
+        tab == 3 -> AdjutantScreen(
             tab = tab,
             onTab = { tab = it },
             onSelf = { sub = "self" },
@@ -624,12 +627,13 @@ fun HomeScreen(
 /**
  * 1.0.12a：底部两页签 ——「计时器」｜「副官」。
  * 1.0.12h：加上「天守阁」（名字可改，页签文字跟它走）——「计时器」｜「天守阁」｜「副官」。
+ * 2027-01-01：在「鸣山雨」与「副官」之间插入「日历」——「计时器」｜「鸣山雨」｜「日历」｜「副官」。
  * 副官页上有「还没读全」提示时，副官那个键点一个小红点（读不全时提醒去填）。
  */
 @Composable
 fun BottomTabBar(tab: Int, onTab: (Int) -> Unit, tenshuName: String = "天守阁", adjName: String = "副官") {
     val warn = needTeachNotice() || (RecogState.running && !RecogState.allDone)
-    val tabs = listOf("计时器", tenshuName, adjName)
+    val tabs = listOf("计时器", tenshuName, "日历", adjName)
     Row(
         Modifier.fillMaxWidth().height(52.dp)
             .background(CARD, RoundedCornerShape(16.dp))
@@ -647,11 +651,11 @@ fun BottomTabBar(tab: Int, onTab: (Int) -> Unit, tenshuName: String = "天守阁
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        label, fontSize = 14.sp,
+                        label, fontSize = 13.sp,
                         fontWeight = if (on) FontWeight.Bold else FontWeight.Normal,
                         color = if (on) BLUE else DIM
                     )
-                    if (i == 2 && warn) {
+                    if (i == 3 && warn) {
                         Spacer(Modifier.width(5.dp))
                         Box(Modifier.width(7.dp).height(7.dp)
                             .background(RED, RoundedCornerShape(4.dp)))

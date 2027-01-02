@@ -74,6 +74,30 @@ class Prefs(ctx: Context) {
         get() = sp.getInt("guide_font_step", 1).coerceIn(0, 4)
         set(v) = sp.edit().putInt("guide_font_step", v.coerceIn(0, 4)).apply()
 
+    // ── 2027-01-01：日历页配色（春/夏/秋/冬 四套基础配色；没存过 = 按当前月份自动定）──
+    var calendarSeason: String
+        get() = sp.getString("calendar_season", "") ?: ""
+        set(v) = sp.edit().putString("calendar_season", v).apply()
+
+    // ── 2027-01-01：贴在日期上的贴纸（"2027-1-1=3;2027-1-5=7"，键是 年-月(0起)-日，值是圆章序号）──
+    // 2027-01-02 起不再写这个键：只当旧数据迁移的来路读一次，新的都进下面的 calendarDays
+    var calendarStickers: String
+        get() = sp.getString("calendar_stickers", "") ?: ""
+        set(v) = sp.edit().putString("calendar_stickers", v).apply()
+
+    // ── 2027-01-02：「这一天」的字、那天的贴纸和每枚自己的字（JSON 串）──
+    // {"2027-2-20":{"note":"下午去看了奶奶…","st":[{"k":2,"t":"晒太阳"},{"k":0,"t":"三月初三"}]}}
+    // 键仍是 年-月(0起)-日；st 有序、可多枚、t 是这枚自己写的字（可空）
+    var calendarDays: String
+        get() = sp.getString("calendar_days", "") ?: ""
+        set(v) = sp.edit().putString("calendar_days", v).apply()
+
+    // ── 2027-01-02：预置课表灌过没有（0/缺省 = 还没灌；1 = 灌过 2027 年 1 月课表）──
+    // 只灌一次：之后用户改写 / 撕下都保留，再开不补回来
+    var calendarSeed: Int
+        get() = sp.getInt("calendar_seed", 0)
+        set(v) = sp.edit().putInt("calendar_seed", v).apply()
+
     /** 监控是否开着（重启 App 时用来恢复界面状态） */
     var monitoring: Boolean
         get() = sp.getBoolean("monitoring", false)

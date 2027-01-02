@@ -20,8 +20,8 @@ android {
         applicationId = "com.xiaozhou.yuanzheng"
         minSdk = 26
         targetSdk = 34
-        versionCode = 87
-        versionName = "1.0.14l"
+        versionCode = 89
+        versionName = "1.0.14n"
     }
 
     signingConfigs {
